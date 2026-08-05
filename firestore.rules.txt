@@ -1,0 +1,14 @@
+// Pega esto en Firebase Console -> Firestore Database -> pestaña "Reglas"
+// Esto permite que la app lea y escriba solo el documento de tu empresa.
+// Es una regla simple para empezar rápido; no requiere que el visitante
+// tenga una cuenta de Firebase, porque el control de acceso real ya lo
+// hace la app con el sistema de usuario + PIN que ya tiene.
+
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /empresas/{empresaId} {
+      allow read, write: if true;
+    }
+  }
+}

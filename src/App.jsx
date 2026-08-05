@@ -1,0 +1,1916 @@
+import { useState, useMemo, useEffect } from "react";
+import { AlertTriangle, Plus, Receipt, Users, User, Lock, Wallet, TrendingUp, X, ChevronRight, ChevronLeft, Trash2, Pencil, Loader2, Search, Shield, ArrowLeft, Calendar, Clock, UserCheck, Building2, Phone } from "lucide-react";
+import { doc, getDoc, setDoc } from "firebase/firestore";
+import { db } from "./firebase";
+
+// ID de este negocio en la nube. Cambia este valor por cada cliente distinto
+// para que cada empresa tenga sus datos completamente separados (ver README).
+const EMPRESA_ID = "master-delivery-eliezer";
+
+async function cloudLoad() {
+  const ref = doc(db, "empresas", EMPRESA_ID);
+  const snap = await getDoc(ref);
+  return snap.exists() ? snap.data() : null;
+}
+
+async function cloudSave(data) {
+  const ref = doc(db, "empresas", EMPRESA_ID);
+  await setDoc(ref, JSON.parse(JSON.stringify(data)));
+}
+
+const money = (n) =>
+  new Intl.NumberFormat("es-DO", { style: "currency", currency: "DOP", minimumFractionDigits: 2 }).format(n || 0);
+
+const STORAGE_KEY = "libro-caja-delivery-v1";
+
+const BANCOS_RD = [
+  "Banreservas",
+  "Banco Popular Dominicano",
+  "Banco BHD",
+  "Scotiabank",
+  "Banco Santa Cruz",
+  "Banco Caribe",
+  "Banco Vimenca",
+  "Banco Promerica",
+  "Banco Ademi",
+  "Banco López de Haro",
+  "Banco Múltiple de las Américas (BANCAMÉRICA)",
+  "Citibank",
+  "APAP",
+  "Asociación Cibao",
+  "Asociación La Nacional",
+  "Billetera digital / otra plataforma",
+];
+
+const seedData = {
+  empresa: { nombre: "", telefono: "" },
+  usuarios: [],
+  repartidores: [
+    { id: "r1", nombre: "Ely Manuel Guerrero", comisionPct: 15 },
+    { id: "r2", nombre: "Junior Peña", comisionPct: 15 },
+    { id: "r3", nombre: "Katiuska Reyes", comisionPct: 12 },
+  ],
+  beneficiarios: [
+    { id: "b1", nombre: "Prestamos Central" },
+    { id: "b2", nombre: "Katiuska Reyes" },
+    { id: "b3", nombre: "Junior Peña" },
+  ],
+  comprobantes: [
+    { id: "c1", monto: 50000, referencia: "9605376202", beneficiario: "Prestamos Central", beneficiarioId: "b1", fecha: "2026-08-03T08:20", repartidorId: "r1", nota: "Pago pedido #4471", duplicado: false },
+    { id: "c2", monto: 1200, referencia: "7841122390", beneficiario: "Katiuska Reyes", beneficiarioId: "b2", fecha: "2026-08-03T11:05", repartidorId: "r3", nota: "Entrega zona colonial", duplicado: false },
+    { id: "c3", monto: 850, referencia: "5502217744", beneficiario: "Junior Peña", beneficiarioId: "b3", fecha: "2026-08-03T13:40", repartidorId: "r2", nota: "Pedido restaurante Sol", duplicado: false },
+  ],
+  gastos: [
+    { id: "g1", concepto: "Combustible motor r1", monto: 900, fecha: "2026-08-03", beneficiarioId: null },
+    { id: "g2", concepto: "Mantenimiento moto r2", monto: 1500, fecha: "2026-08-02", beneficiarioId: null },
+  ],
+  entregas: {},
+};
+
+function normalizeData(parsed) {
+  const beneficiarios = Array.isArray(parsed.beneficiarios) ? [...parsed.beneficiarios] : [];
+  const comprobantes = Array.isArray(parsed.comprobantes) ? parsed.comprobantes : [];
+
+  function findOrCreateBeneficiario(nombre) {
+    if (!nombre) return null;
+    let b = beneficiarios.find((x) => x.nombre.toLowerCase() === nombre.toLowerCase());
+    if (!b) {
+      b = { id: "b" + Date.now() + Math.floor(Math.random() * 1000), nombre };
+      beneficiarios.push(b);
+    }
+    return b.id;
+  }
+
+  const migratedComprobantes = comprobantes.map((c) => {
+    if (c.beneficiarioId) return c;
+    return { ...c, beneficiarioId: findOrCreateBeneficiario(c.beneficiario) };
+  });
+
+  return {
+    empresa: parsed.empresa && typeof parsed.empresa === "object" ? { nombre: parsed.empresa.nombre || "", telefono: parsed.empresa.telefono || "" } : { nombre: "", telefono: "" },
+    usuarios: Array.isArray(parsed.usuarios) ? parsed.usuarios : [],
+    repartidores: Array.isArray(parsed.repartidores) ? parsed.repartidores : [],
+    beneficiarios,
+    comprobantes: migratedComprobantes,
+    gastos: Array.isArray(parsed.gastos) ? parsed.gastos : [],
+    entregas: parsed.entregas && typeof parsed.entregas === "object" ? parsed.entregas : {},
+  };
+}
+
+
+function isDuplicate(nuevo, lista, excludeId) {
+  return lista.some(
+    (c) =>
+      c.id !== excludeId &&
+      c.referencia.trim() === nuevo.referencia.trim() &&
+      Number(c.monto) === Number(nuevo.monto) &&
+      c.fecha === nuevo.fecha
+  );
+}
+
+const TABS = [
+  { id: "resumen", label: "Resumen", icon: TrendingUp },
+  { id: "comprobantes", label: "Comprobantes", icon: Receipt },
+  { id: "repartidores", label: "Repartidores", icon: Users },
+  { id: "beneficiarios", label: "Beneficiarios", icon: UserCheck },
+  { id: "gastos", label: "Gastos", icon: Wallet },
+  { id: "usuarios", label: "Usuarios", icon: Shield },
+];
+
+export default function App() {
+  const [tab, setTab] = useState("resumen");
+  const [data, setData] = useState(null);
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState(null);
+  const [session, setSession] = useState(null); // { role: 'admin' } o { role: 'repartidor', repartidorId }
+
+  // Cargar datos guardados al iniciar
+  useEffect(() => {
+    (async () => {
+      try {
+        const parsed = await cloudLoad();
+        setData(parsed ? normalizeData(parsed) : seedData);
+      } catch {
+        setData(seedData);
+      } finally {
+        setLoading(false);
+      }
+    })();
+  }, []);
+
+  // Guardar cada vez que cambian los datos
+  useEffect(() => {
+    if (!data || loading) return;
+    setSaving(true);
+    const t = setTimeout(async () => {
+      try {
+        await cloudSave(data);
+      } catch (e) {
+        setError("No se pudo guardar. Verifica tu conexión.");
+      } finally {
+        setSaving(false);
+      }
+    }, 400);
+    return () => clearTimeout(t);
+  }, [data, loading]);
+
+  if (loading) {
+    return (
+      <div style={{ minHeight: "100vh", display: "flex", alignItems: "center", justifyContent: "center", background: "#0D0A08", fontFamily: "'Inter', sans-serif" }}>
+        <style>{`@import url('https://fonts.googleapis.com/css2?family=Inter:wght@500;600&display=swap');`}</style>
+        <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 10, color: "#C9BFB2" }}>
+          <Loader2 size={26} className="spin" />
+          <style>{`.spin { animation: spin 1s linear infinite; } @keyframes spin { to { transform: rotate(360deg); } }`}</style>
+          <span style={{ fontSize: 14, fontWeight: 600 }}>Cargando datos guardados…</span>
+        </div>
+      </div>
+    );
+  }
+
+  if (!session) {
+    return <AuthScreen data={data} setData={setData} onLogin={setSession} />;
+  }
+
+  return (
+    <Dashboard
+      data={data}
+      setData={setData}
+      tab={tab}
+      setTab={setTab}
+      saving={saving}
+      error={error}
+      setError={setError}
+      session={session}
+      onLogout={() => setSession(null)}
+    />
+  );
+}
+
+function AuthScreen({ data, setData, onLogin }) {
+  const [usuario, setUsuario] = useState("");
+  const [pin, setPin] = useState("");
+  const [err, setErr] = useState("");
+
+  const [suNombre, setSuNombre] = useState("");
+  const [suUsuario, setSuUsuario] = useState("");
+  const [suPin, setSuPin] = useState("");
+  const [suPinConfirm, setSuPinConfirm] = useState("");
+  const [empresaNombre, setEmpresaNombre] = useState("");
+  const [empresaTelefono, setEmpresaTelefono] = useState("");
+
+  const necesitaSetup = data.usuarios.length === 0;
+
+  function crearPrimerAdmin(e) {
+    e.preventDefault();
+    try {
+      if (!suNombre || !suUsuario) return setErr("Completa tu nombre y usuario.");
+      if (suPin.length < 4) return setErr("El PIN debe tener al menos 4 dígitos.");
+      if (suPin !== suPinConfirm) return setErr("Los PIN no coinciden.");
+      const nuevoAdmin = { id: "u" + Date.now(), nombre: suNombre, usuario: suUsuario.toLowerCase().trim(), pin: suPin, rol: "Administrador", repartidorId: null };
+      setData((prev) => ({ ...prev, usuarios: [nuevoAdmin], empresa: { nombre: empresaNombre.trim(), telefono: empresaTelefono.trim() } }));
+      onLogin({ rol: "Administrador", usuarioId: nuevoAdmin.id, repartidorId: null });
+    } catch (ex) {
+      setErr("Error inesperado: " + ex.message);
+    }
+  }
+
+  function entrar(e) {
+    e.preventDefault();
+    try {
+      const u = data.usuarios.find((x) => x.usuario.toLowerCase() === usuario.toLowerCase().trim());
+      if (!u) return setErr("Usuario no encontrado.");
+      if (u.pin !== pin) return setErr("PIN incorrecto.");
+      onLogin({ rol: u.rol, usuarioId: u.id, repartidorId: u.repartidorId || null });
+    } catch (ex) {
+      setErr("Error inesperado: " + ex.message);
+    }
+  }
+
+  return (
+    <div style={{ minHeight: "100vh", background: "radial-gradient(ellipse 900px 600px at 50% -10%, rgba(249,115,22,0.16), transparent), linear-gradient(160deg, #120C08 0%, #1A130D 55%, #0D0A07 100%)", display: "flex", alignItems: "center", justifyContent: "center", padding: 20, position: "relative", overflow: "hidden" }}>
+      <style>{`
+        @import url('https://fonts.googleapis.com/css2?family=Oswald:wght@500;600;700&family=Inter:wght@400;500;600;700&family=IBM+Plex+Mono:wght@600&display=swap');
+        * { box-sizing: border-box; }
+        body { margin:0; }
+        input, button, select { font-family: inherit; }
+        button { cursor: pointer; }
+        .auth-fade { animation: authFade .5s ease both; }
+        @keyframes authFade { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: translateY(0); } }
+        .pin-input:focus, .auth-select:focus { outline: none; border-color: #F97316 !important; box-shadow: 0 0 0 3px rgba(249,115,22,0.18); }
+        .auth-btn-primary:hover { filter: brightness(1.08); }
+      `}</style>
+
+      <div className="auth-fade" style={{ width: "100%", maxWidth: 400, position: "relative", zIndex: 1 }}>
+        <div style={{ textAlign: "center", marginBottom: 22 }}>
+          <div style={{ width: 58, height: 58, borderRadius: 16, background: "linear-gradient(135deg, #FB923C, #EA580C)", display: "flex", alignItems: "center", justifyContent: "center", margin: "0 auto 16px", boxShadow: "0 10px 28px rgba(234,88,12,0.45)" }}>
+            <Receipt size={26} color="#fff" />
+          </div>
+          <div style={{ fontFamily: "'Oswald', sans-serif", fontWeight: 700, fontSize: 26, color: "#fff", letterSpacing: 0.5, textTransform: "uppercase" }}>
+            {data.empresa?.nombre || "Master Delivery Eliezer"}
+          </div>
+          <div style={{ fontSize: 12, color: "#F97316", fontWeight: 600, letterSpacing: 2.5, marginTop: 5, textTransform: "uppercase" }}>
+            {data.empresa?.nombre ? "Delivery · Sistema de control" : "Delivery · Sistema de control"}
+          </div>
+          {data.empresa?.telefono && (
+            <div style={{ fontSize: 12, color: "#A99C8C", marginTop: 4, display: "flex", alignItems: "center", justifyContent: "center", gap: 5 }}>
+              <Phone size={12} /> {data.empresa.telefono}
+            </div>
+          )}
+          <div style={{ width: 60, height: 2, background: "linear-gradient(90deg, transparent, #F97316, transparent)", margin: "14px auto 0" }} />
+        </div>
+
+        <div style={{ background: "rgba(20,14,10,0.92)", backdropFilter: "blur(14px)", border: "1px solid rgba(249,115,22,0.25)", borderRadius: 22, padding: "30px 26px", boxShadow: "0 24px 60px rgba(0,0,0,0.5)" }}>
+          {necesitaSetup ? (
+            <div style={{ display: "flex", flexDirection: "column", gap: 12 }} onKeyDown={(e) => { if (e.key === "Enter") crearPrimerAdmin(e); }}>
+              <div style={{ textAlign: "center", marginBottom: 2 }}>
+                <div style={{ fontWeight: 700, fontSize: 15, color: "#fff", textTransform: "uppercase", letterSpacing: 0.5 }}>Crea la cuenta principal</div>
+                <div style={{ fontSize: 12.5, color: "#A99C8C", marginTop: 3 }}>Primera vez — este usuario será Administrador con acceso total.</div>
+              </div>
+              <Divider text="Configuración inicial" />
+              <TextField label="Tu nombre" value={suNombre} onChange={setSuNombre} icon={User} />
+              <TextField label="Nombre de usuario" value={suUsuario} onChange={setSuUsuario} placeholder="ej. carlos.admin" icon={User} />
+              <PinField label="Crear PIN" value={suPin} onChange={setSuPin} />
+              <PinField label="Confirmar PIN" value={suPinConfirm} onChange={setSuPinConfirm} />
+              <Divider text="Datos de la empresa" />
+              <TextField label="Nombre de la empresa" value={empresaNombre} onChange={setEmpresaNombre} placeholder="ej. Delivery Express" icon={Building2} />
+              <TextField label="Teléfono" value={empresaTelefono} onChange={setEmpresaTelefono} placeholder="ej. 809-555-1234" icon={Phone} />
+              {err && <div style={errStyle}>{err}</div>}
+              <button type="button" onClick={crearPrimerAdmin} className="auth-btn-primary" style={authBtnPrimary}><span>→]</span> Crear y entrar</button>
+            </div>
+          ) : (
+            <div style={{ display: "flex", flexDirection: "column", gap: 12 }} onKeyDown={(e) => { if (e.key === "Enter") entrar(e); }}>
+              <div style={{ textAlign: "center", marginBottom: 2 }}>
+                <div style={{ fontWeight: 700, fontSize: 15, color: "#fff", textTransform: "uppercase", letterSpacing: 0.5 }}>Bienvenido</div>
+              </div>
+              <Divider text="Acceso seguro" />
+              <TextField label="Usuario" value={usuario} onChange={setUsuario} autoFocus icon={User} />
+              <PinField label="PIN" value={pin} onChange={setPin} icon={Lock} />
+              {err && <div style={errStyle}>{err}</div>}
+              <button type="button" onClick={entrar} className="auth-btn-primary" style={authBtnPrimary}><span>→]</span> Iniciar sesión</button>
+            </div>
+          )}
+        </div>
+        <div style={{ textAlign: "center", marginTop: 18, fontSize: 11, color: "#6B6055", letterSpacing: 0.5 }}>
+          © Diseñado y creado por Psintech Solutions
+          <br />
+          809-268-3025 · Sistema POS v1.0
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function Divider({ text }) {
+  return (
+    <div style={{ display: "flex", alignItems: "center", gap: 10, margin: "2px 0 4px" }}>
+      <div style={{ flex: 1, height: 1, background: "rgba(255,255,255,0.12)" }} />
+      <span style={{ fontSize: 10.5, fontWeight: 700, color: "#A99C8C", letterSpacing: 1.5, textTransform: "uppercase", whiteSpace: "nowrap" }}>{text}</span>
+      <div style={{ flex: 1, height: 1, background: "rgba(255,255,255,0.12)" }} />
+    </div>
+  );
+}
+
+function TextField({ label, value, onChange, placeholder, autoFocus, icon: Icon }) {
+  return (
+    <label style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+      <span style={{ fontSize: 11.5, fontWeight: 600, color: "#A99C8C", textTransform: "uppercase", letterSpacing: 0.8 }}>{label}</span>
+      <div style={{ position: "relative", display: "flex", alignItems: "center" }}>
+        {Icon && <Icon size={16} color="#A99C8C" style={{ position: "absolute", left: 16, pointerEvents: "none" }} />}
+        <input
+          className="pin-input"
+          type="text"
+          autoFocus={autoFocus}
+          placeholder={placeholder}
+          value={value}
+          onChange={(e) => onChange(e.target.value)}
+          style={{ ...pinInputStyle, fontSize: 15, letterSpacing: 0.3, fontFamily: "'Inter', sans-serif", width: "100%", paddingLeft: Icon ? 42 : 14 }}
+        />
+      </div>
+    </label>
+  );
+}
+
+function PinField({ label, value, onChange, autoFocus, icon: Icon }) {
+  return (
+    <label style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+      <span style={{ fontSize: 11.5, fontWeight: 600, color: "#A99C8C", textTransform: "uppercase", letterSpacing: 0.8 }}>{label}</span>
+      <div style={{ position: "relative", display: "flex", alignItems: "center" }}>
+        {Icon && <Icon size={16} color="#A99C8C" style={{ position: "absolute", left: 16, pointerEvents: "none" }} />}
+        <input
+          className="pin-input"
+          type="password"
+          inputMode="numeric"
+          autoFocus={autoFocus}
+          value={value}
+          onChange={(e) => onChange(e.target.value)}
+          style={{ ...pinInputStyle, width: "100%", paddingLeft: Icon ? 42 : 14 }}
+        />
+      </div>
+    </label>
+  );
+}
+
+const pinInputStyle = {
+  border: "1.5px solid rgba(255,255,255,0.14)",
+  background: "rgba(0,0,0,0.3)",
+  borderRadius: 999,
+  padding: "12px 14px",
+  fontSize: 20,
+  letterSpacing: 6,
+  fontFamily: "'IBM Plex Mono', monospace",
+  color: "#fff",
+  transition: "border-color .15s, box-shadow .15s",
+};
+
+const selectStyle = {
+  border: "1.5px solid rgba(255,255,255,0.14)",
+  background: "rgba(0,0,0,0.3)",
+  borderRadius: 999,
+  padding: "11px 16px",
+  fontSize: 14,
+  color: "#fff",
+  transition: "border-color .15s, box-shadow .15s",
+};
+
+const authBtnPrimary = {
+  background: "linear-gradient(135deg, #FB923C, #EA580C)",
+  color: "#fff",
+  border: "none",
+  borderRadius: 11,
+  padding: "13px 14px",
+  fontWeight: 700,
+  fontSize: 14.5,
+  letterSpacing: 0.5,
+  textTransform: "uppercase",
+  display: "flex",
+  alignItems: "center",
+  justifyContent: "center",
+  gap: 8,
+  boxShadow: "0 8px 22px rgba(234,88,12,0.4)",
+  transition: "filter .15s",
+};
+
+const authBtnGhost = {
+  background: "rgba(255,255,255,0.04)",
+  color: "#F3EEE7",
+  border: "1.5px solid rgba(255,255,255,0.14)",
+  borderRadius: 11,
+  padding: "13px 14px",
+  fontWeight: 700,
+  fontSize: 14.5,
+  letterSpacing: 0.5,
+  textTransform: "uppercase",
+  transition: "background .15s",
+};
+
+const backBtn = {
+  background: "none",
+  border: "none",
+  color: "#A99C8C",
+  fontSize: 12.5,
+  fontWeight: 600,
+  padding: "4px 0",
+  textAlign: "left",
+};
+
+const errStyle = {
+  fontSize: 12.5,
+  color: "#FCA5A5",
+  background: "rgba(248,113,113,0.14)",
+  padding: "9px 11px",
+  borderRadius: 8,
+  fontWeight: 500,
+};
+
+function Dashboard({ data, setData, tab, setTab, saving, error, setError, session, onLogout }) {
+  const { repartidores, comprobantes, gastos, entregas, beneficiarios } = data;
+  const [showForm, setShowForm] = useState(false);
+  const [dupWarning, setDupWarning] = useState(null);
+  const [editingComprobanteId, setEditingComprobanteId] = useState(null);
+  const isAdmin = session.rol === "Administrador";
+  const miUsuario = data.usuarios.find((u) => u.id === session.usuarioId);
+  const miRepartidor = !isAdmin ? repartidores.find((r) => r.id === session.repartidorId) : null;
+
+  const emptyForm = { monto: "", referencia: "", beneficiario: "", beneficiarioId: "", banco: "", fecha: "", repartidorId: repartidores[0]?.id || "", nota: "" };
+  const [form, setForm] = useState(emptyForm);
+
+  const totales = useMemo(() => {
+    const porRepartidor = repartidores.map((r) => {
+      const cobros = comprobantes.filter((c) => c.repartidorId === r.id && !c.duplicado);
+      const totalCobrado = cobros.reduce((s, c) => s + Number(c.monto), 0);
+      const comision = totalCobrado * (r.comisionPct / 100);
+      const entregado = entregas[r.id] || 0;
+      const saldo = comision - entregado;
+      return { ...r, totalCobrado, comision, entregado, saldo, cantidadPedidos: cobros.length };
+    });
+    const porBeneficiario = beneficiarios.map((b) => {
+      const ingresos = comprobantes.filter((c) => c.beneficiarioId === b.id && !c.duplicado).reduce((s, c) => s + Number(c.monto), 0);
+      const gastosVinculados = gastos.filter((g) => g.beneficiarioId === b.id).reduce((s, g) => s + Number(g.monto), 0);
+      const cantidadComprobantes = comprobantes.filter((c) => c.beneficiarioId === b.id && !c.duplicado).length;
+      return { ...b, ingresos, gastos: gastosVinculados, neto: ingresos - gastosVinculados, cantidadComprobantes };
+    });
+    const totalCobradoGeneral = porRepartidor.reduce((s, r) => s + r.totalCobrado, 0);
+    const totalComisiones = porRepartidor.reduce((s, r) => s + r.comision, 0);
+    const totalGastos = gastos.reduce((s, g) => s + Number(g.monto), 0);
+    const totalDuplicados = comprobantes.filter((c) => c.duplicado).reduce((s, c) => s + Number(c.monto), 0);
+    const pendientePagar = porRepartidor.reduce((s, r) => s + Math.max(r.saldo, 0), 0);
+    return { porRepartidor, porBeneficiario, totalCobradoGeneral, totalComisiones, totalGastos, totalDuplicados, pendientePagar };
+  }, [repartidores, beneficiarios, comprobantes, entregas, gastos]);
+
+  function updateData(patch) {
+    setData((prev) => ({ ...prev, ...patch }));
+  }
+
+  function handleSubmitComprobante(e) {
+    e.preventDefault();
+    if (!form.monto || !form.referencia || !form.fecha) return;
+
+    if (editingComprobanteId) {
+      const dup = isDuplicate(form, comprobantes, editingComprobanteId);
+      updateData({
+        comprobantes: comprobantes.map((c) =>
+          c.id === editingComprobanteId ? { ...c, ...form, monto: Number(form.monto), duplicado: dup } : c
+        ),
+      });
+      if (dup) setDupWarning({ ...form, monto: Number(form.monto) });
+      setEditingComprobanteId(null);
+      setShowForm(false);
+    } else {
+      const dup = isDuplicate(form, comprobantes);
+      const nuevo = { ...form, id: "c" + Date.now(), monto: Number(form.monto), duplicado: dup };
+      updateData({ comprobantes: [nuevo, ...comprobantes] });
+      if (dup) setDupWarning(nuevo);
+      else setShowForm(false);
+    }
+    setForm(emptyForm);
+  }
+
+  function startEditComprobante(c) {
+    setForm({ monto: c.monto, referencia: c.referencia, beneficiario: c.beneficiario, beneficiarioId: c.beneficiarioId || "", banco: c.banco || "", fecha: c.fecha, repartidorId: c.repartidorId, nota: c.nota });
+    setEditingComprobanteId(c.id);
+    setShowForm(true);
+  }
+
+  function deleteComprobante(id) {
+    updateData({ comprobantes: comprobantes.filter((c) => c.id !== id) });
+  }
+
+  function toggleDuplicado(id) {
+    updateData({ comprobantes: comprobantes.map((c) => (c.id === id ? { ...c, duplicado: !c.duplicado } : c)) });
+  }
+
+  function registrarEntrega(repartidorId, monto) {
+    updateData({ entregas: { ...entregas, [repartidorId]: (entregas[repartidorId] || 0) + Number(monto) } });
+  }
+
+  function addRepartidor(nombre, comisionPct) {
+    updateData({ repartidores: [...repartidores, { id: "r" + Date.now(), nombre, comisionPct: Number(comisionPct) }] });
+  }
+
+  function updateRepartidor(id, patch) {
+    updateData({ repartidores: repartidores.map((r) => (r.id === id ? { ...r, ...patch } : r)) });
+  }
+
+  function deleteRepartidor(id) {
+    const tieneComprobantes = comprobantes.some((c) => c.repartidorId === id);
+    if (tieneComprobantes) {
+      setError("Este repartidor tiene comprobantes registrados. Elimínalos primero o reasígnalos.");
+      return;
+    }
+    updateData({ repartidores: repartidores.filter((r) => r.id !== id) });
+  }
+
+  function addBeneficiario(nombre) {
+    const nuevo = { id: "b" + Date.now(), nombre };
+    updateData({ beneficiarios: [...beneficiarios, nuevo] });
+    return nuevo;
+  }
+
+  function updateBeneficiario(id, patch) {
+    updateData({ beneficiarios: beneficiarios.map((b) => (b.id === id ? { ...b, ...patch } : b)) });
+  }
+
+  function deleteBeneficiario(id) {
+    const enUso = comprobantes.some((c) => c.beneficiarioId === id) || gastos.some((g) => g.beneficiarioId === id);
+    if (enUso) {
+      setError("Este beneficiario tiene comprobantes o gastos vinculados. Elimínalos o reasígnalos primero.");
+      return;
+    }
+    updateData({ beneficiarios: beneficiarios.filter((b) => b.id !== id) });
+  }
+
+  function addGasto(gasto) {
+    updateData({ gastos: [{ ...gasto, id: "g" + Date.now(), monto: Number(gasto.monto) }, ...gastos] });
+  }
+
+  function deleteGasto(id) {
+    updateData({ gastos: gastos.filter((g) => g.id !== id) });
+  }
+
+  function addUsuario(u) {
+    updateData({ usuarios: [...data.usuarios, { ...u, id: "u" + Date.now() }] });
+  }
+
+  function updateEmpresa(patch) {
+    updateData({ empresa: { ...data.empresa, ...patch } });
+  }
+
+  function updateUsuario(id, patch) {
+    updateData({ usuarios: data.usuarios.map((u) => (u.id === id ? { ...u, ...patch } : u)) });
+  }
+
+  function deleteUsuario(id) {
+    const esUltimoAdmin = data.usuarios.filter((u) => u.rol === "Administrador").length === 1 && data.usuarios.find((u) => u.id === id)?.rol === "Administrador";
+    if (esUltimoAdmin) {
+      setError("No puedes eliminar al único Administrador. Crea otro primero.");
+      return;
+    }
+    if (id === session.usuarioId) {
+      setError("No puedes eliminar tu propio usuario mientras tienes la sesión iniciada.");
+      return;
+    }
+    updateData({ usuarios: data.usuarios.filter((u) => u.id !== id) });
+  }
+
+  return (
+    <div style={{ minHeight: "100vh", background: "#0D0A08", fontFamily: "'Inter', sans-serif", color: "#F3EEE7" }}>
+      <style>{`
+        @import url('https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;600;700&family=Inter:wght@400;500;600;700&family=IBM+Plex+Mono:wght@500;600&display=swap');
+        * { box-sizing: border-box; }
+        body { margin: 0; }
+        .mono { font-family: 'IBM Plex Mono', monospace; }
+        .display { font-family: 'Space Grotesk', sans-serif; }
+        ::-webkit-scrollbar { width: 8px; height: 8px; }
+        ::-webkit-scrollbar-thumb { background: #3A342C; border-radius: 4px; }
+        button { cursor: pointer; font-family: inherit; }
+        input, select, textarea { font-family: inherit; }
+      `}</style>
+
+      <header style={{ background: "#1C140E", padding: "24px 20px 60px", position: "relative", overflow: "hidden" }}>
+        <div style={{ position: "absolute", inset: 0, backgroundImage: "repeating-linear-gradient(90deg, transparent, transparent 39px, rgba(255,255,255,0.03) 40px)" }} />
+        <div style={{ maxWidth: 980, margin: "0 auto", position: "relative" }}>
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, marginBottom: 6 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+              <div style={{ width: 34, height: 34, borderRadius: 8, background: "#F97316", display: "flex", alignItems: "center", justifyContent: "center" }}>
+                <Receipt size={18} color="#fff" />
+              </div>
+              <span className="mono" style={{ color: "#9CA9C4", fontSize: 12, letterSpacing: 2 }}>MASTER DELIVERY ELIEZER</span>
+            </div>
+            <div style={{ display: "flex", alignItems: "center", gap: 14 }}>
+              <div style={{ fontSize: 11.5, color: saving ? "#FBBF24" : "#6EC9BB", fontWeight: 600, display: "flex", alignItems: "center", gap: 5 }}>
+                {saving ? (
+                  <>
+                    <Loader2 size={12} className="spin" /> Guardando…
+                  </>
+                ) : (
+                  "Datos guardados"
+                )}
+              </div>
+              <button onClick={onLogout} style={{ fontSize: 12, fontWeight: 600, color: "#B7C0D6", background: "none", border: "1px solid rgba(255,255,255,0.25)", borderRadius: 7, padding: "5px 10px" }}>
+                {miUsuario?.nombre || (isAdmin ? "Administrador" : miRepartidor?.nombre)} · Salir
+              </button>
+            </div>
+          </div>
+          <h1 className="display" style={{ color: "#fff", fontSize: 30, fontWeight: 700, margin: "4px 0 4px" }}>
+            Control de comprobantes y cuentas
+          </h1>
+          <p style={{ color: "#B7C0D6", fontSize: 14.5, margin: 0, maxWidth: 560 }}>
+            {isAdmin ? "Los datos quedan guardados automáticamente, aunque cierres la ventana." : "Aquí ves tu propio saldo y tus comprobantes registrados."}
+          </p>
+        </div>
+      </header>
+
+      <div style={{ maxWidth: 980, margin: "-34px auto 0", padding: "0 20px", position: "relative" }}>
+        <nav style={{ display: "flex", gap: 6, background: "rgba(255,255,255,0.045)", borderRadius: 14, padding: 6, boxShadow: "0 8px 24px rgba(18,32,61,0.12)", border: "1px solid rgba(255,255,255,0.08)" }}>
+          {(isAdmin ? TABS : TABS.filter((t) => t.id === "resumen")).map((t) => {
+            const Icon = t.icon;
+            const active = tab === t.id;
+            return (
+              <button
+                key={t.id}
+                onClick={() => setTab(t.id)}
+                style={{
+                  flex: 1,
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  gap: 7,
+                  padding: "10px 8px",
+                  borderRadius: 9,
+                  border: "none",
+                  background: active ? "#1C140E" : "transparent",
+                  color: active ? "#fff" : "#C9BFB2",
+                  fontWeight: 600,
+                  fontSize: 13.5,
+                  transition: "all .15s",
+                }}
+              >
+                <Icon size={16} />
+                {t.label}
+              </button>
+            );
+          })}
+        </nav>
+      </div>
+
+      <main style={{ maxWidth: 980, margin: "0 auto", padding: "24px 20px 80px" }}>
+        {error && (
+          <Card style={{ borderColor: "rgba(248,113,113,0.35)", background: "rgba(248,113,113,0.10)", marginBottom: 16, display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+            <span style={{ color: "#F87171", fontSize: 13.5, fontWeight: 600 }}>{error}</span>
+            <button onClick={() => setError(null)} style={{ background: "none", border: "none", color: "#F87171" }}>
+              <X size={16} />
+            </button>
+          </Card>
+        )}
+
+        {tab === "resumen" && isAdmin && <Resumen totales={totales} comprobantes={comprobantes} />}
+        {tab === "resumen" && !isAdmin && (
+          <MiCuenta
+            repartidor={totales.porRepartidor.find((r) => r.id === session.repartidorId)}
+            comprobantes={comprobantes.filter((c) => c.repartidorId === session.repartidorId)}
+          />
+        )}
+
+        {tab === "comprobantes" && isAdmin && (
+          <Comprobantes
+            comprobantes={comprobantes}
+            repartidores={repartidores}
+            beneficiarios={beneficiarios}
+            addBeneficiario={addBeneficiario}
+            showForm={showForm}
+            setShowForm={(v) => {
+              setShowForm(v);
+              if (!v) {
+                setEditingComprobanteId(null);
+                setForm(emptyForm);
+              }
+            }}
+            form={form}
+            setForm={setForm}
+            handleSubmit={handleSubmitComprobante}
+            toggleDuplicado={toggleDuplicado}
+            deleteComprobante={deleteComprobante}
+            startEdit={startEditComprobante}
+            editingComprobanteId={editingComprobanteId}
+            dupWarning={dupWarning}
+            setDupWarning={setDupWarning}
+          />
+        )}
+
+        {tab === "repartidores" && isAdmin && (
+          <Repartidores
+            porRepartidor={totales.porRepartidor}
+            registrarEntrega={registrarEntrega}
+            addRepartidor={addRepartidor}
+            updateRepartidor={updateRepartidor}
+            deleteRepartidor={deleteRepartidor}
+          />
+        )}
+
+        {tab === "beneficiarios" && isAdmin && (
+          <Beneficiarios
+            porBeneficiario={totales.porBeneficiario}
+            addBeneficiario={addBeneficiario}
+            updateBeneficiario={updateBeneficiario}
+            deleteBeneficiario={deleteBeneficiario}
+          />
+        )}
+
+        {tab === "gastos" && isAdmin && <Gastos gastos={gastos} beneficiarios={beneficiarios} addGasto={addGasto} deleteGasto={deleteGasto} />}
+
+        {tab === "usuarios" && isAdmin && (
+          <Usuarios
+            usuarios={data.usuarios}
+            repartidores={repartidores}
+            addUsuario={addUsuario}
+            updateUsuario={updateUsuario}
+            deleteUsuario={deleteUsuario}
+            miUsuarioId={session.usuarioId}
+            empresa={data.empresa}
+            updateEmpresa={updateEmpresa}
+          />
+        )}
+      </main>
+    </div>
+  );
+}
+
+function Card({ children, style }) {
+  return <div style={{ background: "rgba(255,255,255,0.045)", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 14, padding: 20, ...style }}>{children}</div>;
+}
+
+function StatCard({ label, value, sub, accent }) {
+  return (
+    <Card style={{ flex: "1 1 200px" }}>
+      <div style={{ fontSize: 12.5, color: "#A99C8C", fontWeight: 600, letterSpacing: 0.3, marginBottom: 8 }}>{label}</div>
+      <div className="mono" style={{ fontSize: 24, fontWeight: 600, color: accent || "#F3EEE7" }}>{value}</div>
+      {sub && <div style={{ fontSize: 12.5, color: "#A99C8C", marginTop: 4 }}>{sub}</div>}
+    </Card>
+  );
+}
+
+function Resumen({ totales, comprobantes }) {
+  const duplicadosCount = comprobantes.filter((c) => c.duplicado).length;
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+      <div style={{ display: "flex", gap: 14, flexWrap: "wrap" }}>
+        <StatCard label="COBRADO POR REPARTIDORES" value={money(totales.totalCobradoGeneral)} sub="Suma de comprobantes válidos" />
+        <StatCard label="COMISIONES GENERADAS" value={money(totales.totalComisiones)} sub="Lo que le corresponde a cada repartidor" accent="#F97316" />
+        <StatCard label="PENDIENTE POR PAGAR" value={money(totales.pendientePagar)} sub="Saldo a favor de repartidores" accent="#FBBF24" />
+        <StatCard label="GASTOS OPERATIVOS" value={money(totales.totalGastos)} sub="Combustible, mantenimiento, otros" accent="#D64545" />
+      </div>
+
+      {duplicadosCount > 0 && (
+        <Card style={{ borderColor: "rgba(251,191,36,0.35)", background: "rgba(251,191,36,0.12)", display: "flex", alignItems: "center", gap: 12 }}>
+          <AlertTriangle size={20} color="#FBBF24" />
+          <div>
+            <div style={{ fontWeight: 700, fontSize: 14, color: "#FBBF24" }}>
+              {duplicadosCount} comprobante{duplicadosCount > 1 ? "s" : ""} marcado{duplicadosCount > 1 ? "s" : ""} como duplicado
+            </div>
+            <div style={{ fontSize: 13, color: "#FBBF24" }}>
+              Total sin contabilizar por duplicados: <span className="mono">{money(totales.totalDuplicados)}</span>
+            </div>
+          </div>
+        </Card>
+      )}
+
+      <Card>
+        <div className="display" style={{ fontWeight: 700, fontSize: 16, marginBottom: 14 }}>Saldo por repartidor</div>
+        <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+          {totales.porRepartidor.length === 0 && (
+            <div style={{ fontSize: 13.5, color: "#A99C8C" }}>Aún no hay repartidores. Agrega uno en la pestaña "Repartidores".</div>
+          )}
+          {totales.porRepartidor.map((r) => (
+            <div key={r.id} style={{ display: "flex", alignItems: "center", justifyContent: "space-between", padding: "10px 0", borderBottom: "1px solid rgba(255,255,255,0.08)" }}>
+              <div>
+                <div style={{ fontWeight: 600, fontSize: 14 }}>{r.nombre}</div>
+                <div style={{ fontSize: 12.5, color: "#A99C8C" }}>{r.cantidadPedidos} pedido{r.cantidadPedidos !== 1 ? "s" : ""} · comisión {r.comisionPct}%</div>
+              </div>
+              <div className="mono" style={{ fontWeight: 600, color: r.saldo > 0 ? "#F97316" : r.saldo < 0 ? "#D64545" : "#C9BFB2" }}>
+                {r.saldo === 0 ? "Al día" : r.saldo > 0 ? `Le debemos ${money(r.saldo)}` : `Nos debe ${money(Math.abs(r.saldo))}`}
+              </div>
+            </div>
+          ))}
+        </div>
+      </Card>
+    </div>
+  );
+}
+
+function MiCuenta({ repartidor, comprobantes }) {
+  if (!repartidor) {
+    return <Card style={{ textAlign: "center", color: "#A99C8C" }}>No se encontró tu información.</Card>;
+  }
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+      <div style={{ display: "flex", gap: 14, flexWrap: "wrap" }}>
+        <StatCard label="COBRADO EN PEDIDOS" value={money(repartidor.totalCobrado)} sub={`${repartidor.cantidadPedidos} pedidos`} />
+        <StatCard label="TU COMISIÓN" value={money(repartidor.comision)} sub={`${repartidor.comisionPct}% por pedido`} accent="#F97316" />
+        <StatCard label="YA TE ENTREGARON" value={money(repartidor.entregado)} />
+        <StatCard
+          label={repartidor.saldo >= 0 ? "TE DEBEN" : "DEBES"}
+          value={money(Math.abs(repartidor.saldo))}
+          accent={repartidor.saldo > 0 ? "#F97316" : repartidor.saldo < 0 ? "#D64545" : "#C9BFB2"}
+        />
+      </div>
+
+      <Card>
+        <div className="display" style={{ fontWeight: 700, fontSize: 16, marginBottom: 14 }}>Tus comprobantes</div>
+        <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+          {comprobantes.length === 0 && <div style={{ fontSize: 13.5, color: "#A99C8C" }}>Aún no tienes comprobantes registrados.</div>}
+          {comprobantes.map((c) => (
+            <div key={c.id} style={{ borderBottom: "1px solid rgba(255,255,255,0.08)", paddingBottom: 10 }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                <span className="mono" style={{ fontWeight: 600, fontSize: 14.5 }}>{money(c.monto)}</span>
+                {c.duplicado && (
+                  <span style={{ fontSize: 11, fontWeight: 700, color: "#F87171", background: "rgba(248,113,113,0.14)", padding: "2px 7px", borderRadius: 20 }}>DUPLICADO</span>
+                )}
+              </div>
+              <div style={{ fontSize: 12, color: "#A99C8C" }}>
+                Ref. {c.referencia}{c.banco ? ` · ${c.banco}` : ""} · {c.fecha.replace("T", " ")}
+              </div>
+            </div>
+          ))}
+        </div>
+      </Card>
+    </div>
+  );
+}
+
+function Comprobantes({ comprobantes, repartidores, beneficiarios, addBeneficiario, showForm, setShowForm, form, setForm, handleSubmit, toggleDuplicado, deleteComprobante, startEdit, editingComprobanteId, dupWarning, setDupWarning }) {
+  const nombreRepartidor = (id) => repartidores.find((r) => r.id === id)?.nombre || "—";
+  const [query, setQuery] = useState("");
+  const [nuevoBeneficiario, setNuevoBeneficiario] = useState("");
+  const [creandoBeneficiario, setCreandoBeneficiario] = useState(false);
+
+  const filtrados = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return comprobantes;
+    return comprobantes.filter((c) => {
+      const rep = nombreRepartidor(c.repartidorId).toLowerCase();
+      return (
+        c.referencia.toLowerCase().includes(q) ||
+        (c.beneficiario || "").toLowerCase().includes(q) ||
+        (c.banco || "").toLowerCase().includes(q) ||
+        (c.nota || "").toLowerCase().includes(q) ||
+        rep.includes(q) ||
+        String(c.monto).includes(q)
+      );
+    });
+  }, [query, comprobantes, repartidores]);
+
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 10 }}>
+        <div className="display" style={{ fontWeight: 700, fontSize: 18 }}>Comprobantes registrados</div>
+        <button
+          onClick={() => setShowForm(!showForm)}
+          disabled={repartidores.length === 0}
+          style={{ display: "flex", alignItems: "center", gap: 6, background: repartidores.length === 0 ? "rgba(255,255,255,0.14)" : "#1C140E", color: "#fff", border: "none", borderRadius: 9, padding: "9px 14px", fontWeight: 600, fontSize: 13.5 }}
+        >
+          {showForm ? <X size={15} /> : <Plus size={15} />}
+          {showForm ? "Cerrar" : "Registrar comprobante"}
+        </button>
+      </div>
+
+      <div style={{ position: "relative" }}>
+        <Search size={16} color="#A99C8C" style={{ position: "absolute", left: 12, top: "50%", transform: "translateY(-50%)", pointerEvents: "none" }} />
+        <input
+          value={query}
+          onChange={(e) => setQuery(e.target.value)}
+          placeholder="Buscar por número de referencia, monto, repartidor o beneficiario…"
+          style={{ ...inputStyle, width: "100%", padding: "11px 12px 11px 36px", fontSize: 14 }}
+        />
+        {query && (
+          <button onClick={() => setQuery("")} style={{ position: "absolute", right: 10, top: "50%", transform: "translateY(-50%)", background: "none", border: "none", color: "#A99C8C" }}>
+            <X size={15} />
+          </button>
+        )}
+      </div>
+
+      {query && (
+        <div style={{ fontSize: 12.5, color: "#A99C8C" }}>
+          {filtrados.length} resultado{filtrados.length !== 1 ? "s" : ""} para "{query}"
+        </div>
+      )}
+
+      {repartidores.length === 0 && (
+        <Card style={{ background: "rgba(251,191,36,0.12)", borderColor: "rgba(251,191,36,0.35)" }}>
+          <span style={{ fontSize: 13.5, color: "#FBBF24" }}>Agrega al menos un repartidor antes de registrar comprobantes.</span>
+        </Card>
+      )}
+
+      {dupWarning && (
+        <Card style={{ borderColor: "rgba(248,113,113,0.35)", background: "rgba(248,113,113,0.10)", display: "flex", gap: 12, alignItems: "flex-start" }}>
+          <AlertTriangle size={20} color="#F87171" style={{ flexShrink: 0, marginTop: 2 }} />
+          <div style={{ flex: 1 }}>
+            <div style={{ fontWeight: 700, fontSize: 14, color: "#F87171" }}>Posible pago duplicado</div>
+            <div style={{ fontSize: 13, color: "#F87171", marginTop: 2 }}>
+              Ya existe un comprobante con la misma referencia, monto y fecha/hora. Se guardó marcado como duplicado para que no afecte los totales; revísalo en la lista de abajo.
+            </div>
+          </div>
+          <button onClick={() => setDupWarning(null)} style={{ background: "none", border: "none", color: "#F87171" }}>
+            <X size={16} />
+          </button>
+        </Card>
+      )}
+
+      {showForm && (
+        <Card>
+          <div style={{ fontWeight: 700, fontSize: 14, marginBottom: 12 }}>
+            {editingComprobanteId ? "Editar comprobante" : "Nuevo comprobante"}
+          </div>
+          <form onSubmit={handleSubmit} style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
+            <Field label="Monto (RD$)">
+              <input type="number" step="0.01" required value={form.monto} onChange={(e) => setForm({ ...form, monto: e.target.value })} style={inputStyle} />
+            </Field>
+            <Field label="Referencia / No. confirmación">
+              <input required value={form.referencia} onChange={(e) => setForm({ ...form, referencia: e.target.value })} style={inputStyle} />
+            </Field>
+            <Field label="Banco / plataforma">
+              <select
+                value={BANCOS_RD.includes(form.banco) || form.banco === "" ? form.banco : "__otro__"}
+                onChange={(e) => setForm({ ...form, banco: e.target.value === "__otro__" ? " " : e.target.value })}
+                style={inputStyle}
+              >
+                <option value="">Selecciona…</option>
+                {BANCOS_RD.map((b) => (
+                  <option key={b} value={b}>{b}</option>
+                ))}
+                <option value="__otro__">Otro (escribir)</option>
+              </select>
+              {(!BANCOS_RD.includes(form.banco) && form.banco !== "") && (
+                <input
+                  placeholder="Nombre del banco o plataforma"
+                  value={form.banco.trim()}
+                  onChange={(e) => setForm({ ...form, banco: e.target.value })}
+                  style={{ ...inputStyle, marginTop: 6 }}
+                />
+              )}
+            </Field>
+            <Field label="Beneficiario">
+              {creandoBeneficiario ? (
+                <div style={{ display: "flex", gap: 6 }}>
+                  <input
+                    autoFocus
+                    placeholder="Nombre del nuevo beneficiario"
+                    value={nuevoBeneficiario}
+                    onChange={(e) => setNuevoBeneficiario(e.target.value)}
+                    style={{ ...inputStyle, flex: 1 }}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (!nuevoBeneficiario.trim()) return;
+                      const creado = addBeneficiario(nuevoBeneficiario.trim());
+                      setForm({ ...form, beneficiario: creado.nombre, beneficiarioId: creado.id });
+                      setNuevoBeneficiario("");
+                      setCreandoBeneficiario(false);
+                    }}
+                    style={{ background: "#F97316", color: "#fff", border: "none", borderRadius: 8, padding: "0 12px", fontWeight: 600, fontSize: 13 }}
+                  >
+                    Crear
+                  </button>
+                  <button type="button" onClick={() => setCreandoBeneficiario(false)} style={{ background: "none", border: "1px solid rgba(255,255,255,0.14)", borderRadius: 8, padding: "0 10px", color: "#A99C8C" }}>
+                    <X size={14} />
+                  </button>
+                </div>
+              ) : (
+                <select
+                  value={form.beneficiarioId || ""}
+                  onChange={(e) => {
+                    if (e.target.value === "__nuevo__") {
+                      setCreandoBeneficiario(true);
+                      return;
+                    }
+                    const b = beneficiarios.find((x) => x.id === e.target.value);
+                    setForm({ ...form, beneficiarioId: e.target.value, beneficiario: b ? b.nombre : "" });
+                  }}
+                  style={inputStyle}
+                >
+                  <option value="">Selecciona…</option>
+                  {beneficiarios.map((b) => (
+                    <option key={b.id} value={b.id}>{b.nombre}</option>
+                  ))}
+                  <option value="__nuevo__">+ Registrar nuevo beneficiario</option>
+                </select>
+              )}
+            </Field>
+            <Field label="Fecha y hora">
+              <DateTimeField
+                value={form.fecha}
+                onChange={(v) => setForm({ ...form, fecha: v })}
+              />
+            </Field>
+            <Field label="Repartidor">
+              <select value={form.repartidorId} onChange={(e) => setForm({ ...form, repartidorId: e.target.value })} style={inputStyle}>
+                {repartidores.map((r) => (
+                  <option key={r.id} value={r.id}>{r.nombre}</option>
+                ))}
+              </select>
+            </Field>
+            <Field label="Nota / pedido">
+              <input value={form.nota} onChange={(e) => setForm({ ...form, nota: e.target.value })} style={inputStyle} />
+            </Field>
+            <div style={{ gridColumn: "1 / -1" }}>
+              <button type="submit" style={{ background: "#F97316", color: "#fff", border: "none", borderRadius: 9, padding: "10px 16px", fontWeight: 600, fontSize: 13.5 }}>
+                {editingComprobanteId ? "Guardar cambios" : "Guardar comprobante"}
+              </button>
+            </div>
+          </form>
+        </Card>
+      )}
+
+      <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+        {comprobantes.length === 0 && (
+          <Card style={{ textAlign: "center", color: "#A99C8C", fontSize: 13.5 }}>Todavía no hay comprobantes registrados.</Card>
+        )}
+        {comprobantes.length > 0 && filtrados.length === 0 && (
+          <Card style={{ textAlign: "center", color: "#A99C8C", fontSize: 13.5 }}>No se encontró ningún comprobante con "{query}".</Card>
+        )}
+        {filtrados.map((c) => (
+          <div
+            key={c.id}
+            style={{
+              background: "rgba(255,255,255,0.045)",
+              border: `1px solid ${c.duplicado ? "rgba(248,113,113,0.35)" : "rgba(255,255,255,0.08)"}`,
+              borderLeft: `4px solid ${c.duplicado ? "#D64545" : "#F97316"}`,
+              borderRadius: 10,
+              padding: "14px 16px",
+              display: "flex",
+              justifyContent: "space-between",
+              alignItems: "center",
+              gap: 10,
+              flexWrap: "wrap",
+            }}
+          >
+            <div>
+              <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 3 }}>
+                <span className="mono" style={{ fontWeight: 600, fontSize: 15 }}>{money(c.monto)}</span>
+                {c.duplicado && (
+                  <span style={{ fontSize: 11, fontWeight: 700, color: "#F87171", background: "rgba(248,113,113,0.14)", padding: "2px 7px", borderRadius: 20 }}>DUPLICADO</span>
+                )}
+              </div>
+              <div style={{ fontSize: 12.5, color: "#A99C8C" }}>
+                Ref. {c.referencia}{c.banco ? ` · ${c.banco}` : ""} · {nombreRepartidor(c.repartidorId)} · {c.fecha.replace("T", " ")}
+                {c.nota ? ` · ${c.nota}` : ""}
+              </div>
+            </div>
+            <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
+              <button
+                onClick={() => toggleDuplicado(c.id)}
+                style={{ fontSize: 12, fontWeight: 600, color: c.duplicado ? "#F97316" : "#F87171", background: "none", border: "1px solid currentColor", borderRadius: 7, padding: "6px 10px", whiteSpace: "nowrap" }}
+              >
+                {c.duplicado ? "Marcar válido" : "Marcar duplicado"}
+              </button>
+              <button onClick={() => startEdit(c)} style={iconBtnStyle} title="Editar">
+                <Pencil size={14} />
+              </button>
+              <button onClick={() => deleteComprobante(c.id)} style={{ ...iconBtnStyle, color: "#D64545" }} title="Eliminar">
+                <Trash2 size={14} />
+              </button>
+            </div>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function Field({ label, children }) {
+  return (
+    <label style={{ display: "flex", flexDirection: "column", gap: 5, fontSize: 12.5, fontWeight: 600, color: "#C9BFB2" }}>
+      {label}
+      {children}
+    </label>
+  );
+}
+
+const inputStyle = {
+  border: "1px solid rgba(255,255,255,0.14)",
+  background: "rgba(0,0,0,0.25)",
+  borderRadius: 8,
+  padding: "9px 10px",
+  fontSize: 13.5,
+  outline: "none",
+  color: "#F3EEE7",
+};
+
+const iconBtnStyle = {
+  border: "1px solid rgba(255,255,255,0.14)",
+  background: "rgba(255,255,255,0.045)",
+  borderRadius: 7,
+  padding: "6px 8px",
+  display: "flex",
+  alignItems: "center",
+  color: "#C9BFB2",
+};
+
+function Repartidores({ porRepartidor, registrarEntrega, addRepartidor, updateRepartidor, deleteRepartidor }) {
+  const [montos, setMontos] = useState({});
+  const [showAdd, setShowAdd] = useState(false);
+  const [nuevo, setNuevo] = useState({ nombre: "", comisionPct: "15" });
+  const [editingId, setEditingId] = useState(null);
+  const [editComision, setEditComision] = useState("");
+
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+        <div className="display" style={{ fontWeight: 700, fontSize: 18 }}>Cuentas por repartidor</div>
+        <button
+          onClick={() => setShowAdd((s) => !s)}
+          style={{ display: "flex", alignItems: "center", gap: 6, background: "#1C140E", color: "#fff", border: "none", borderRadius: 9, padding: "9px 14px", fontWeight: 600, fontSize: 13.5 }}
+        >
+          {showAdd ? <X size={15} /> : <Plus size={15} />}
+          {showAdd ? "Cerrar" : "Nuevo repartidor"}
+        </button>
+      </div>
+
+      {showAdd && (
+        <Card>
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (!nuevo.nombre) return;
+              addRepartidor(nuevo.nombre, nuevo.comisionPct);
+              setNuevo({ nombre: "", comisionPct: "15" });
+              setShowAdd(false);
+            }}
+            style={{ display: "grid", gridTemplateColumns: "2fr 1fr auto", gap: 10, alignItems: "end" }}
+          >
+            <Field label="Nombre del repartidor">
+              <input required value={nuevo.nombre} onChange={(e) => setNuevo({ ...nuevo, nombre: e.target.value })} style={inputStyle} />
+            </Field>
+            <Field label="Comisión %">
+              <input type="number" step="0.1" required value={nuevo.comisionPct} onChange={(e) => setNuevo({ ...nuevo, comisionPct: e.target.value })} style={inputStyle} />
+            </Field>
+            <button type="submit" style={{ background: "#F97316", color: "#fff", border: "none", borderRadius: 8, padding: "9px 14px", fontWeight: 600, fontSize: 13, height: 38 }}>
+              Agregar
+            </button>
+          </form>
+          <div style={{ fontSize: 12, color: "#A99C8C", marginTop: 8 }}>Para darle acceso al sistema a este repartidor, créale una cuenta en la pestaña "Usuarios".</div>
+        </Card>
+      )}
+
+      {porRepartidor.length === 0 && (
+        <Card style={{ textAlign: "center", color: "#A99C8C", fontSize: 13.5 }}>Aún no hay repartidores registrados.</Card>
+      )}
+
+      {porRepartidor.map((r) => (
+        <Card key={r.id}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", flexWrap: "wrap", gap: 12 }}>
+            <div>
+              <div style={{ fontWeight: 700, fontSize: 15.5 }}>{r.nombre}</div>
+              {editingId === r.id ? (
+                <div style={{ display: "flex", alignItems: "center", gap: 6, marginTop: 4 }}>
+                  <input
+                    type="number"
+                    step="0.1"
+                    value={editComision}
+                    onChange={(e) => setEditComision(e.target.value)}
+                    style={{ ...inputStyle, width: 70, padding: "4px 7px" }}
+                  />
+                  <span style={{ fontSize: 12.5, color: "#A99C8C" }}>%</span>
+                  <button
+                    onClick={() => {
+                      updateRepartidor(r.id, { comisionPct: Number(editComision) });
+                      setEditingId(null);
+                    }}
+                    style={{ fontSize: 12, fontWeight: 600, color: "#F97316", background: "none", border: "1px solid currentColor", borderRadius: 6, padding: "3px 8px" }}
+                  >
+                    Guardar
+                  </button>
+                </div>
+              ) : (
+                <div style={{ fontSize: 12.5, color: "#A99C8C", display: "flex", alignItems: "center", gap: 6 }}>
+                  Comisión {r.comisionPct}% · {r.cantidadPedidos} pedidos registrados
+                  <button
+                    onClick={() => {
+                      setEditingId(r.id);
+                      setEditComision(String(r.comisionPct));
+                    }}
+                    style={{ ...iconBtnStyle, padding: "3px 5px" }}
+                    title="Editar comisión"
+                  >
+                    <Pencil size={12} />
+                  </button>
+                </div>
+              )}
+            </div>
+            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              <div
+                className="mono"
+                style={{
+                  fontWeight: 700,
+                  fontSize: 15,
+                  padding: "6px 12px",
+                  borderRadius: 20,
+                  background: r.saldo > 0 ? "rgba(52,211,153,0.14)" : r.saldo < 0 ? "rgba(248,113,113,0.14)" : "rgba(255,255,255,0.08)",
+                  color: r.saldo > 0 ? "#F97316" : r.saldo < 0 ? "#D64545" : "#C9BFB2",
+                }}
+              >
+                {r.saldo === 0 ? "Al día" : r.saldo > 0 ? `Le debemos ${money(r.saldo)}` : `Nos debe ${money(Math.abs(r.saldo))}`}
+              </div>
+              <button onClick={() => deleteRepartidor(r.id)} style={{ ...iconBtnStyle, color: "#D64545" }} title="Eliminar repartidor">
+                <Trash2 size={14} />
+              </button>
+            </div>
+          </div>
+
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 10, marginTop: 16 }}>
+            <MiniStat label="Cobrado en pedidos" value={money(r.totalCobrado)} />
+            <MiniStat label="Comisión generada" value={money(r.comision)} />
+            <MiniStat label="Ya entregado" value={money(r.entregado)} />
+          </div>
+
+          <div style={{ display: "flex", gap: 8, marginTop: 14 }}>
+            <input
+              type="number"
+              placeholder="Monto a entregar"
+              value={montos[r.id] || ""}
+              onChange={(e) => setMontos({ ...montos, [r.id]: e.target.value })}
+              style={{ ...inputStyle, flex: 1 }}
+            />
+            <button
+              onClick={() => {
+                if (!montos[r.id]) return;
+                registrarEntrega(r.id, montos[r.id]);
+                setMontos({ ...montos, [r.id]: "" });
+              }}
+              style={{ background: "#1C140E", color: "#fff", border: "none", borderRadius: 8, padding: "9px 14px", fontWeight: 600, fontSize: 13, display: "flex", alignItems: "center", gap: 5 }}
+            >
+              Registrar pago <ChevronRight size={14} />
+            </button>
+          </div>
+        </Card>
+      ))}
+    </div>
+  );
+}
+
+function MiniStat({ label, value }) {
+  return (
+    <div style={{ background: "rgba(255,255,255,0.045)", borderRadius: 8, padding: "10px 12px" }}>
+      <div style={{ fontSize: 11.5, color: "#A99C8C", fontWeight: 600, marginBottom: 4 }}>{label}</div>
+      <div className="mono" style={{ fontWeight: 600, fontSize: 14 }}>{value}</div>
+    </div>
+  );
+}
+
+function Gastos({ gastos, beneficiarios, addGasto, deleteGasto }) {
+  const [form, setForm] = useState({ concepto: "", monto: "", fecha: "", beneficiarioId: "" });
+  const total = gastos.reduce((s, g) => s + Number(g.monto), 0);
+  const nombreBeneficiario = (id) => beneficiarios.find((b) => b.id === id)?.nombre || null;
+
+  function handleAdd(e) {
+    e.preventDefault();
+    if (!form.concepto || !form.monto || !form.fecha) return;
+    addGasto({ ...form, beneficiarioId: form.beneficiarioId || null });
+    setForm({ concepto: "", monto: "", fecha: "", beneficiarioId: "" });
+  }
+
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+        <div className="display" style={{ fontWeight: 700, fontSize: 18 }}>Gastos operativos</div>
+        <div className="mono" style={{ fontWeight: 700, color: "#D64545" }}>{money(total)} total</div>
+      </div>
+
+      <Card>
+        <form onSubmit={handleAdd} style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
+          <Field label="Concepto">
+            <input required value={form.concepto} onChange={(e) => setForm({ ...form, concepto: e.target.value })} style={inputStyle} />
+          </Field>
+          <Field label="Monto (RD$)">
+            <input type="number" step="0.01" required value={form.monto} onChange={(e) => setForm({ ...form, monto: e.target.value })} style={inputStyle} />
+          </Field>
+          <Field label="Fecha">
+            <DateField value={form.fecha} onChange={(d) => setForm({ ...form, fecha: d })} />
+          </Field>
+          <Field label="Beneficiario (opcional)">
+            <select value={form.beneficiarioId} onChange={(e) => setForm({ ...form, beneficiarioId: e.target.value })} style={inputStyle}>
+              <option value="">Ninguno</option>
+              {beneficiarios.map((b) => (
+                <option key={b.id} value={b.id}>{b.nombre}</option>
+              ))}
+            </select>
+          </Field>
+          <div style={{ gridColumn: "1 / -1" }}>
+            <button type="submit" style={{ background: "#F97316", color: "#fff", border: "none", borderRadius: 9, padding: "10px 16px", fontWeight: 600, fontSize: 13.5 }}>
+              Agregar
+            </button>
+          </div>
+        </form>
+      </Card>
+
+      <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+        {gastos.length === 0 && <Card style={{ textAlign: "center", color: "#A99C8C", fontSize: 13.5 }}>No hay gastos registrados.</Card>}
+        {gastos.map((g) => (
+          <div key={g.id} style={{ background: "rgba(255,255,255,0.045)", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 10, padding: "12px 16px", display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+            <div>
+              <div style={{ fontWeight: 600, fontSize: 14 }}>{g.concepto}</div>
+              <div style={{ fontSize: 12.5, color: "#A99C8C" }}>{g.fecha}{nombreBeneficiario(g.beneficiarioId) ? ` · ${nombreBeneficiario(g.beneficiarioId)}` : ""}</div>
+            </div>
+            <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+              <div className="mono" style={{ fontWeight: 600, color: "#D64545" }}>{money(g.monto)}</div>
+              <button onClick={() => deleteGasto(g.id)} style={{ ...iconBtnStyle, color: "#D64545" }} title="Eliminar">
+                <Trash2 size={14} />
+              </button>
+            </div>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function Usuarios({ usuarios, repartidores, addUsuario, updateUsuario, deleteUsuario, miUsuarioId, empresa, updateEmpresa }) {
+  const [showAdd, setShowAdd] = useState(false);
+  const [nuevo, setNuevo] = useState({ nombre: "", usuario: "", pin: "", rol: "Repartidor", repartidorId: repartidores[0]?.id || "" });
+  const [err, setErr] = useState("");
+  const [editingId, setEditingId] = useState(null);
+  const [editPin, setEditPin] = useState("");
+  const [editandoEmpresa, setEditandoEmpresa] = useState(false);
+  const [empNombre, setEmpNombre] = useState(empresa?.nombre || "");
+  const [empTelefono, setEmpTelefono] = useState(empresa?.telefono || "");
+
+  function handleAdd(e) {
+    e.preventDefault();
+    setErr("");
+    if (!nuevo.nombre || !nuevo.usuario) return setErr("Completa el nombre y el usuario.");
+    if (nuevo.pin.length < 4) return setErr("El PIN debe tener al menos 4 dígitos.");
+    if (usuarios.some((u) => u.usuario.toLowerCase() === nuevo.usuario.toLowerCase().trim())) return setErr("Ese nombre de usuario ya existe.");
+    if (nuevo.rol === "Repartidor" && !nuevo.repartidorId) return setErr("Selecciona a qué repartidor pertenece esta cuenta.");
+    addUsuario({
+      nombre: nuevo.nombre,
+      usuario: nuevo.usuario.toLowerCase().trim(),
+      pin: nuevo.pin,
+      rol: nuevo.rol,
+      repartidorId: nuevo.rol === "Repartidor" ? nuevo.repartidorId : null,
+    });
+    setNuevo({ nombre: "", usuario: "", pin: "", rol: "Repartidor", repartidorId: repartidores[0]?.id || "" });
+    setShowAdd(false);
+  }
+
+  const nombreRepartidor = (id) => repartidores.find((r) => r.id === id)?.nombre || "—";
+
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+      <Card>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: editandoEmpresa ? 12 : 0 }}>
+          <div className="display" style={{ fontWeight: 700, fontSize: 16 }}>Datos de la empresa</div>
+          {!editandoEmpresa && (
+            <button onClick={() => setEditandoEmpresa(true)} style={{ ...iconBtnStyle, padding: "5px 8px" }} title="Editar">
+              <Pencil size={13} />
+            </button>
+          )}
+        </div>
+        {editandoEmpresa ? (
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
+            <Field label="Nombre de la empresa">
+              <input value={empNombre} onChange={(e) => setEmpNombre(e.target.value)} style={inputStyle} placeholder="ej. Delivery Express" />
+            </Field>
+            <Field label="Teléfono">
+              <input value={empTelefono} onChange={(e) => setEmpTelefono(e.target.value)} style={inputStyle} placeholder="ej. 809-555-1234" />
+            </Field>
+            <div style={{ gridColumn: "1 / -1", display: "flex", gap: 8 }}>
+              <button
+                onClick={() => { updateEmpresa({ nombre: empNombre.trim(), telefono: empTelefono.trim() }); setEditandoEmpresa(false); }}
+                style={{ background: "#F97316", color: "#fff", border: "none", borderRadius: 8, padding: "8px 14px", fontWeight: 600, fontSize: 13 }}
+              >
+                Guardar
+              </button>
+              <button onClick={() => setEditandoEmpresa(false)} style={{ background: "none", border: "1px solid rgba(255,255,255,0.14)", color: "#A99C8C", borderRadius: 8, padding: "8px 14px", fontWeight: 600, fontSize: 13 }}>
+                Cancelar
+              </button>
+            </div>
+          </div>
+        ) : (
+          <div style={{ fontSize: 13.5, color: empresa?.nombre ? "#F3EEE7" : "#A99C8C" }}>
+            {empresa?.nombre || "Sin nombre de empresa configurado"}
+            {empresa?.telefono && ` · ${empresa.telefono}`}
+          </div>
+        )}
+      </Card>
+
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+        <div className="display" style={{ fontWeight: 700, fontSize: 18 }}>Usuarios y roles</div>
+        <button
+          onClick={() => { setShowAdd((s) => !s); setErr(""); }}
+          style={{ display: "flex", alignItems: "center", gap: 6, background: "#1C140E", color: "#fff", border: "none", borderRadius: 9, padding: "9px 14px", fontWeight: 600, fontSize: 13.5 }}
+        >
+          {showAdd ? <X size={15} /> : <Plus size={15} />}
+          {showAdd ? "Cerrar" : "Nuevo usuario"}
+        </button>
+      </div>
+
+      {showAdd && (
+        <Card>
+          <form onSubmit={handleAdd} style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
+            <Field label="Nombre completo">
+              <input required value={nuevo.nombre} onChange={(e) => setNuevo({ ...nuevo, nombre: e.target.value })} style={inputStyle} />
+            </Field>
+            <Field label="Nombre de usuario (para entrar)">
+              <input required value={nuevo.usuario} onChange={(e) => setNuevo({ ...nuevo, usuario: e.target.value })} style={inputStyle} placeholder="ej. junior.pena" />
+            </Field>
+            <Field label="PIN (mínimo 4 dígitos)">
+              <input value={nuevo.pin} onChange={(e) => setNuevo({ ...nuevo, pin: e.target.value })} style={inputStyle} placeholder="1234" />
+            </Field>
+            <Field label="Rol">
+              <select value={nuevo.rol} onChange={(e) => setNuevo({ ...nuevo, rol: e.target.value })} style={inputStyle}>
+                <option value="Administrador">Administrador — acceso total</option>
+                <option value="Repartidor">Repartidor — solo su cuenta</option>
+              </select>
+            </Field>
+            {nuevo.rol === "Repartidor" && (
+              <Field label="¿Cuál repartidor es?">
+                <select value={nuevo.repartidorId} onChange={(e) => setNuevo({ ...nuevo, repartidorId: e.target.value })} style={inputStyle}>
+                  {repartidores.length === 0 && <option value="">Primero crea un repartidor</option>}
+                  {repartidores.map((r) => (
+                    <option key={r.id} value={r.id}>{r.nombre}</option>
+                  ))}
+                </select>
+              </Field>
+            )}
+            {err && (
+              <div style={{ gridColumn: "1 / -1", fontSize: 12.5, color: "#F87171", background: "rgba(248,113,113,0.14)", padding: "8px 10px", borderRadius: 7 }}>{err}</div>
+            )}
+            <div style={{ gridColumn: "1 / -1" }}>
+              <button type="submit" style={{ background: "#F97316", color: "#fff", border: "none", borderRadius: 9, padding: "10px 16px", fontWeight: 600, fontSize: 13.5 }}>
+                Crear usuario
+              </button>
+            </div>
+          </form>
+        </Card>
+      )}
+
+      <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+        {usuarios.length === 0 && <Card style={{ textAlign: "center", color: "#A99C8C", fontSize: 13.5 }}>No hay usuarios todavía.</Card>}
+        {usuarios.map((u) => (
+          <div key={u.id} style={{ background: "rgba(255,255,255,0.045)", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 10, padding: "14px 16px", display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 10 }}>
+            <div>
+              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                <span style={{ fontWeight: 600, fontSize: 14.5 }}>{u.nombre}</span>
+                {u.id === miUsuarioId && (
+                  <span style={{ fontSize: 10.5, fontWeight: 700, color: "#F97316", background: "rgba(249,115,22,0.14)", padding: "2px 6px", borderRadius: 20 }}>TÚ</span>
+                )}
+                <span
+                  style={{
+                    fontSize: 10.5,
+                    fontWeight: 700,
+                    letterSpacing: 0.4,
+                    textTransform: "uppercase",
+                    padding: "2px 8px",
+                    borderRadius: 20,
+                    background: u.rol === "Administrador" ? "rgba(249,115,22,0.16)" : "rgba(52,211,153,0.14)",
+                    color: u.rol === "Administrador" ? "#F97316" : "#34D399",
+                  }}
+                >
+                  {u.rol}
+                </span>
+              </div>
+              <div style={{ fontSize: 12.5, color: "#A99C8C", marginTop: 3 }}>
+                Usuario: <span className="mono">{u.usuario}</span>
+                {u.rol === "Repartidor" && u.repartidorId && ` · Cuenta de ${nombreRepartidor(u.repartidorId)}`}
+              </div>
+            </div>
+            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              {editingId === u.id ? (
+                <>
+                  <input value={editPin} onChange={(e) => setEditPin(e.target.value)} placeholder="Nuevo PIN" style={{ ...inputStyle, width: 100, padding: "6px 8px" }} />
+                  <button
+                    onClick={() => {
+                      if (editPin.length < 4) return;
+                      updateUsuario(u.id, { pin: editPin });
+                      setEditingId(null);
+                      setEditPin("");
+                    }}
+                    style={{ fontSize: 12, fontWeight: 600, color: "#F97316", background: "none", border: "1px solid currentColor", borderRadius: 6, padding: "5px 9px" }}
+                  >
+                    Guardar
+                  </button>
+                </>
+              ) : (
+                <button
+                  onClick={() => { setEditingId(u.id); setEditPin(""); }}
+                  style={{ fontSize: 12, fontWeight: 600, color: "#C9BFB2", background: "none", border: "1px solid rgba(255,255,255,0.14)", borderRadius: 6, padding: "5px 9px" }}
+                >
+                  Cambiar PIN
+                </button>
+              )}
+              <button onClick={() => deleteUsuario(u.id)} style={{ ...iconBtnStyle, color: "#D64545" }} title="Eliminar usuario">
+                <Trash2 size={14} />
+              </button>
+            </div>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+const MESES = ["Enero", "Febrero", "Marzo", "Abril", "Mayo", "Junio", "Julio", "Agosto", "Septiembre", "Octubre", "Noviembre", "Diciembre"];
+const MESES_ABREV = ["Ene", "Feb", "Mar", "Abr", "May", "Jun", "Jul", "Ago", "Sep", "Oct", "Nov", "Dic"];
+const DIAS_SEMANA = ["Dom", "Lun", "Mar", "Mié", "Jue", "Vie", "Sáb"];
+
+function DateField({ value, onChange }) {
+  const [open, setOpen] = useState(false);
+  const initial = value ? new Date(value + "T00:00:00") : new Date();
+  const [viewYear, setViewYear] = useState(initial.getFullYear());
+  const [viewMonth, setViewMonth] = useState(initial.getMonth());
+
+  function displayText() {
+    if (!value) return "Selecciona una fecha";
+    const d = new Date(value + "T00:00:00");
+    return `${String(d.getDate()).padStart(2, "0")} ${MESES_ABREV[d.getMonth()]} ${d.getFullYear()}`;
+  }
+
+  function buildCells() {
+    const firstWeekday = new Date(viewYear, viewMonth, 1).getDay();
+    const daysInMonth = new Date(viewYear, viewMonth + 1, 0).getDate();
+    const daysInPrevMonth = new Date(viewYear, viewMonth, 0).getDate();
+    const cells = [];
+    for (let i = firstWeekday - 1; i >= 0; i--) {
+      cells.push({ day: daysInPrevMonth - i, dateStr: null });
+    }
+    for (let d = 1; d <= daysInMonth; d++) {
+      const dateStr = `${viewYear}-${String(viewMonth + 1).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
+      cells.push({ day: d, dateStr });
+    }
+    let next = 1;
+    while (cells.length < 42) {
+      cells.push({ day: next++, dateStr: null });
+    }
+    return cells;
+  }
+
+  function goMonth(delta) {
+    let m = viewMonth + delta;
+    let y = viewYear;
+    if (m < 0) { m = 11; y -= 1; }
+    if (m > 11) { m = 0; y += 1; }
+    setViewMonth(m);
+    setViewYear(y);
+  }
+
+  const todayStr = new Date().toISOString().split("T")[0];
+  const cells = buildCells();
+
+  return (
+    <div style={{ position: "relative" }}>
+      <button
+        type="button"
+        onClick={() => setOpen((o) => !o)}
+        style={{ ...inputStyle, width: "100%", textAlign: "left", display: "flex", alignItems: "center", gap: 8, cursor: "pointer" }}
+      >
+        <Calendar size={15} color="#A99C8C" />
+        <span style={{ color: value ? "#F3EEE7" : "#A99C8C" }}>{displayText()}</span>
+      </button>
+
+      {open && (
+        <>
+          <div onClick={() => setOpen(false)} style={{ position: "fixed", inset: 0, zIndex: 40 }} />
+          <div
+            style={{
+              position: "absolute",
+              top: "calc(100% + 6px)",
+              left: 0,
+              zIndex: 50,
+              width: 280,
+              background: "#1A130D",
+              border: "1px solid rgba(249,115,22,0.25)",
+              borderRadius: 14,
+              padding: 14,
+              boxShadow: "0 20px 50px rgba(0,0,0,0.5)",
+            }}
+          >
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 10 }}>
+              <button type="button" onClick={() => goMonth(-1)} style={{ background: "none", border: "none", color: "#A99C8C", padding: 4, display: "flex" }}>
+                <ChevronLeft size={18} />
+              </button>
+              <span style={{ fontWeight: 700, fontSize: 14, color: "#fff" }}>{MESES[viewMonth]} {viewYear}</span>
+              <button type="button" onClick={() => goMonth(1)} style={{ background: "none", border: "none", color: "#A99C8C", padding: 4, display: "flex" }}>
+                <ChevronRight size={18} />
+              </button>
+            </div>
+
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(7, 1fr)", gap: 2, marginBottom: 4 }}>
+              {DIAS_SEMANA.map((d) => (
+                <div key={d} style={{ textAlign: "center", fontSize: 10.5, fontWeight: 700, color: "#F97316", padding: "4px 0" }}>{d}</div>
+              ))}
+            </div>
+
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(7, 1fr)", gap: 2 }}>
+              {cells.map((c, i) => {
+                const isCurrent = !!c.dateStr;
+                const isSelected = c.dateStr && c.dateStr === value;
+                const isToday = c.dateStr && c.dateStr === todayStr;
+                return (
+                  <button
+                    type="button"
+                    key={i}
+                    disabled={!isCurrent}
+                    onClick={() => { onChange(c.dateStr); setOpen(false); }}
+                    style={{
+                      aspectRatio: "1",
+                      border: isToday && !isSelected ? "1px solid #F97316" : "none",
+                      borderRadius: 8,
+                      background: isSelected ? "linear-gradient(135deg, #FB923C, #EA580C)" : "transparent",
+                      color: !isCurrent ? "rgba(255,255,255,0.2)" : isSelected ? "#fff" : "#F3EEE7",
+                      fontWeight: isSelected ? 700 : 500,
+                      fontSize: 13,
+                      cursor: isCurrent ? "pointer" : "default",
+                    }}
+                  >
+                    {c.day}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
+
+function DateTimeField({ value, onChange }) {
+  const [open, setOpen] = useState(false);
+  const dateStr = value && value.includes("T") ? value.split("T")[0] : "";
+  const timeStr = value && value.includes("T") ? value.split("T")[1] : "";
+  const initial = dateStr ? new Date(dateStr + "T00:00:00") : new Date();
+  const [viewYear, setViewYear] = useState(initial.getFullYear());
+  const [viewMonth, setViewMonth] = useState(initial.getMonth());
+
+  function nowParts() {
+    const now = new Date();
+    return {
+      date: `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`,
+      time: `${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}`,
+    };
+  }
+
+  function displayText() {
+    if (!dateStr) return "Selecciona fecha y hora";
+    const d = new Date(dateStr + "T00:00:00");
+    const fechaTxt = `${String(d.getDate()).padStart(2, "0")} ${MESES_ABREV[d.getMonth()]} ${d.getFullYear()}`;
+    return timeStr ? `${fechaTxt}, ${formatHora12(timeStr)}` : fechaTxt;
+  }
+
+  function formatHora12(t) {
+    const [h, m] = t.split(":").map(Number);
+    const ampm = h >= 12 ? "p.m." : "a.m.";
+    const h12 = h % 12 === 0 ? 12 : h % 12;
+    return `${h12}:${String(m).padStart(2, "0")} ${ampm}`;
+  }
+
+  function selectDay(d) {
+    const t = timeStr || nowParts().time;
+    onChange(`${d}T${t}`);
+  }
+
+  function setTime(t) {
+    const d = dateStr || nowParts().date;
+    onChange(`${d}T${t}`);
+  }
+
+  function useNow() {
+    const n = nowParts();
+    onChange(`${n.date}T${n.time}`);
+    setOpen(false);
+  }
+
+  function buildCells() {
+    const firstWeekday = new Date(viewYear, viewMonth, 1).getDay();
+    const daysInMonth = new Date(viewYear, viewMonth + 1, 0).getDate();
+    const daysInPrevMonth = new Date(viewYear, viewMonth, 0).getDate();
+    const cells = [];
+    for (let i = firstWeekday - 1; i >= 0; i--) cells.push({ day: daysInPrevMonth - i, dateStr: null });
+    for (let d = 1; d <= daysInMonth; d++) {
+      cells.push({ day: d, dateStr: `${viewYear}-${String(viewMonth + 1).padStart(2, "0")}-${String(d).padStart(2, "0")}` });
+    }
+    let next = 1;
+    while (cells.length < 42) cells.push({ day: next++, dateStr: null });
+    return cells;
+  }
+
+  function goMonth(delta) {
+    let m = viewMonth + delta, y = viewYear;
+    if (m < 0) { m = 11; y -= 1; }
+    if (m > 11) { m = 0; y += 1; }
+    setViewMonth(m);
+    setViewYear(y);
+  }
+
+  const todayStr = new Date().toISOString().split("T")[0];
+  const cells = buildCells();
+
+  return (
+    <div style={{ position: "relative" }}>
+      <button
+        type="button"
+        onClick={() => setOpen((o) => !o)}
+        style={{ ...inputStyle, width: "100%", textAlign: "left", display: "flex", alignItems: "center", gap: 8, cursor: "pointer" }}
+      >
+        <Calendar size={15} color="#A99C8C" />
+        <span style={{ color: dateStr ? "#F3EEE7" : "#A99C8C" }}>{displayText()}</span>
+      </button>
+
+      {open && (
+        <>
+          <div onClick={() => setOpen(false)} style={{ position: "fixed", inset: 0, zIndex: 40 }} />
+          <div
+            style={{
+              position: "absolute",
+              top: "calc(100% + 6px)",
+              left: 0,
+              zIndex: 50,
+              width: 288,
+              background: "#1A130D",
+              border: "1px solid rgba(249,115,22,0.25)",
+              borderRadius: 14,
+              padding: 14,
+              boxShadow: "0 20px 50px rgba(0,0,0,0.5)",
+            }}
+          >
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 10 }}>
+              <button type="button" onClick={() => goMonth(-1)} style={{ background: "none", border: "none", color: "#A99C8C", padding: 4, display: "flex" }}>
+                <ChevronLeft size={18} />
+              </button>
+              <span style={{ fontWeight: 700, fontSize: 14, color: "#fff" }}>{MESES[viewMonth]} {viewYear}</span>
+              <button type="button" onClick={() => goMonth(1)} style={{ background: "none", border: "none", color: "#A99C8C", padding: 4, display: "flex" }}>
+                <ChevronRight size={18} />
+              </button>
+            </div>
+
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(7, 1fr)", gap: 2, marginBottom: 4 }}>
+              {DIAS_SEMANA.map((d) => (
+                <div key={d} style={{ textAlign: "center", fontSize: 10.5, fontWeight: 700, color: "#F97316", padding: "4px 0" }}>{d}</div>
+              ))}
+            </div>
+
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(7, 1fr)", gap: 2, marginBottom: 12 }}>
+              {cells.map((c, i) => {
+                const isCurrent = !!c.dateStr;
+                const isSelected = c.dateStr && c.dateStr === dateStr;
+                const isToday = c.dateStr && c.dateStr === todayStr;
+                return (
+                  <button
+                    type="button"
+                    key={i}
+                    disabled={!isCurrent}
+                    onClick={() => selectDay(c.dateStr)}
+                    style={{
+                      aspectRatio: "1",
+                      border: isToday && !isSelected ? "1px solid #F97316" : "none",
+                      borderRadius: 8,
+                      background: isSelected ? "linear-gradient(135deg, #FB923C, #EA580C)" : "transparent",
+                      color: !isCurrent ? "rgba(255,255,255,0.2)" : isSelected ? "#fff" : "#F3EEE7",
+                      fontWeight: isSelected ? 700 : 500,
+                      fontSize: 13,
+                      cursor: isCurrent ? "pointer" : "default",
+                    }}
+                  >
+                    {c.day}
+                  </button>
+                );
+              })}
+            </div>
+
+            <div style={{ display: "flex", alignItems: "center", gap: 8, borderTop: "1px solid rgba(255,255,255,0.08)", paddingTop: 12 }}>
+              <Clock size={14} color="#A99C8C" style={{ flexShrink: 0 }} />
+              <input
+                type="time"
+                value={timeStr}
+                onChange={(e) => setTime(e.target.value)}
+                style={{ ...pinInputStyleSmall, flex: 1 }}
+              />
+              <button type="button" onClick={useNow} style={{ fontSize: 11.5, fontWeight: 700, color: "#F97316", background: "rgba(249,115,22,0.12)", border: "1px solid rgba(249,115,22,0.3)", borderRadius: 7, padding: "8px 10px", whiteSpace: "nowrap" }}>
+                Ahora
+              </button>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setOpen(false)}
+              style={{ width: "100%", marginTop: 10, background: "#F97316", color: "#fff", border: "none", borderRadius: 8, padding: "8px 0", fontWeight: 700, fontSize: 12.5 }}
+            >
+              Listo
+            </button>
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
+
+const pinInputStyleSmall = {
+  border: "1px solid rgba(255,255,255,0.14)",
+  background: "rgba(0,0,0,0.3)",
+  borderRadius: 8,
+  padding: "6px 8px",
+  fontSize: 13,
+  fontFamily: "'IBM Plex Mono', monospace",
+  color: "#fff",
+};
+
+function Beneficiarios({ porBeneficiario, addBeneficiario, updateBeneficiario, deleteBeneficiario }) {
+  const [showAdd, setShowAdd] = useState(false);
+  const [nombre, setNombre] = useState("");
+  const [editingId, setEditingId] = useState(null);
+  const [editNombre, setEditNombre] = useState("");
+
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+        <div className="display" style={{ fontWeight: 700, fontSize: 18 }}>Beneficiarios</div>
+        <button
+          onClick={() => setShowAdd((s) => !s)}
+          style={{ display: "flex", alignItems: "center", gap: 6, background: "#1C140E", color: "#fff", border: "none", borderRadius: 9, padding: "9px 14px", fontWeight: 600, fontSize: 13.5 }}
+        >
+          {showAdd ? <X size={15} /> : <Plus size={15} />}
+          {showAdd ? "Cerrar" : "Nuevo beneficiario"}
+        </button>
+      </div>
+
+      <div style={{ fontSize: 12.5, color: "#A99C8C" }}>
+        Cada beneficiario lleva su propio control: cuánto ha recibido en comprobantes (ingresos) y cuánto se le ha gastado o pagado por fuera (gastos vinculados).
+      </div>
+
+      {showAdd && (
+        <Card>
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (!nombre.trim()) return;
+              addBeneficiario(nombre.trim());
+              setNombre("");
+              setShowAdd(false);
+            }}
+            style={{ display: "flex", gap: 10 }}
+          >
+            <input required placeholder="Nombre del beneficiario" value={nombre} onChange={(e) => setNombre(e.target.value)} style={{ ...inputStyle, flex: 1 }} />
+            <button type="submit" style={{ background: "#F97316", color: "#fff", border: "none", borderRadius: 8, padding: "9px 16px", fontWeight: 600, fontSize: 13 }}>
+              Agregar
+            </button>
+          </form>
+        </Card>
+      )}
+
+      {porBeneficiario.length === 0 && (
+        <Card style={{ textAlign: "center", color: "#A99C8C", fontSize: 13.5 }}>Aún no hay beneficiarios registrados.</Card>
+      )}
+
+      {porBeneficiario.map((b) => (
+        <Card key={b.id}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", flexWrap: "wrap", gap: 12 }}>
+            <div style={{ flex: 1, minWidth: 160 }}>
+              {editingId === b.id ? (
+                <div style={{ display: "flex", gap: 6 }}>
+                  <input value={editNombre} onChange={(e) => setEditNombre(e.target.value)} style={{ ...inputStyle, flex: 1 }} />
+                  <button
+                    onClick={() => { updateBeneficiario(b.id, { nombre: editNombre }); setEditingId(null); }}
+                    style={{ fontSize: 12, fontWeight: 600, color: "#F97316", background: "none", border: "1px solid currentColor", borderRadius: 6, padding: "3px 10px" }}
+                  >
+                    Guardar
+                  </button>
+                </div>
+              ) : (
+                <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                  <span style={{ fontWeight: 700, fontSize: 15.5 }}>{b.nombre}</span>
+                  <button onClick={() => { setEditingId(b.id); setEditNombre(b.nombre); }} style={{ ...iconBtnStyle, padding: "3px 5px" }} title="Editar nombre">
+                    <Pencil size={12} />
+                  </button>
+                </div>
+              )}
+              <div style={{ fontSize: 12.5, color: "#A99C8C", marginTop: 3 }}>{b.cantidadComprobantes} comprobante{b.cantidadComprobantes !== 1 ? "s" : ""} recibidos</div>
+            </div>
+            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              <div
+                className="mono"
+                style={{
+                  fontWeight: 700,
+                  fontSize: 14,
+                  padding: "6px 12px",
+                  borderRadius: 20,
+                  background: b.neto >= 0 ? "rgba(52,211,153,0.14)" : "rgba(248,113,113,0.14)",
+                  color: b.neto >= 0 ? "#34D399" : "#F87171",
+                }}
+              >
+                Neto {money(b.neto)}
+              </div>
+              <button onClick={() => deleteBeneficiario(b.id)} style={{ ...iconBtnStyle, color: "#D64545" }} title="Eliminar beneficiario">
+                <Trash2 size={14} />
+              </button>
+            </div>
+          </div>
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(2, 1fr)", gap: 10, marginTop: 14 }}>
+            <MiniStat label="Ingresos (comprobantes)" value={money(b.ingresos)} />
+            <MiniStat label="Gastos vinculados" value={money(b.gastos)} />
+          </div>
+        </Card>
+      ))}
+    </div>
+  );
+}
