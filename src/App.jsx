@@ -1,5 +1,5 @@
 import { useState, useMemo, useEffect } from "react";
-import { AlertTriangle, Plus, Receipt, Users, User, Lock, Wallet, TrendingUp, X, ChevronRight, ChevronLeft, Trash2, Pencil, Loader2, Search, Shield, ArrowLeft, Calendar, Clock, UserCheck, Building2, Phone, History, Banknote, CreditCard, PiggyBank, Bell } from "lucide-react";
+import { AlertTriangle, Plus, Receipt, Users, User, Lock, Wallet, TrendingUp, X, ChevronRight, ChevronLeft, Trash2, Pencil, Loader2, Search, Shield, ArrowLeft, Calendar, Clock, UserCheck, Building2, Phone, History, Banknote, CreditCard, PiggyBank, Bell, Activity } from "lucide-react";
 import { doc, getDoc, setDoc } from "firebase/firestore";
 import { db } from "./firebase";
 
@@ -69,6 +69,7 @@ const seedData = {
   deudores: [],
   movimientosDeuda: [],
   turnosCaja: [],
+  logs: [],
 };
 
 function normalizeData(parsed) {
@@ -118,6 +119,7 @@ function normalizeData(parsed) {
     deudores: Array.isArray(parsed.deudores) ? parsed.deudores : [],
     movimientosDeuda: Array.isArray(parsed.movimientosDeuda) ? parsed.movimientosDeuda : [],
     turnosCaja: Array.isArray(parsed.turnosCaja) ? parsed.turnosCaja : [],
+    logs: Array.isArray(parsed.logs) ? parsed.logs : [],
   };
 }
 
@@ -140,6 +142,7 @@ const TABS = [
   { id: "caja", label: "Caja", icon: PiggyBank },
   { id: "gastos", label: "Gastos", icon: Wallet },
   { id: "usuarios", label: "Usuarios", icon: Shield },
+  { id: "actividad", label: "Actividad", icon: Activity },
 ];
 
 export default function App() {
@@ -449,7 +452,7 @@ const errStyle = {
 };
 
 function Dashboard({ data, setData, tab, setTab, saving, error, setError, session, onLogout }) {
-  const { repartidores, comprobantes, gastos, entregas, beneficiarios, fondos, deudores, movimientosDeuda, turnosCaja } = data;
+  const { repartidores, comprobantes, gastos, entregas, beneficiarios, fondos, deudores, movimientosDeuda, turnosCaja, logs } = data;
   const [showForm, setShowForm] = useState(false);
   const [dupWarning, setDupWarning] = useState(null);
   const [editingComprobanteId, setEditingComprobanteId] = useState(null);
@@ -505,6 +508,18 @@ function Dashboard({ data, setData, tab, setTab, saving, error, setError, sessio
     setData((prev) => ({ ...prev, ...patch }));
   }
 
+  function registrarLog(accion, detalle) {
+    const entrada = {
+      id: "log" + Date.now() + Math.floor(Math.random() * 1000),
+      usuarioId: session.usuarioId,
+      usuarioNombre: miUsuario?.nombre || (isAdmin ? "Administrador" : "Repartidor"),
+      accion,
+      detalle: detalle || "",
+      fecha: new Date().toISOString(),
+    };
+    setData((prev) => ({ ...prev, logs: [entrada, ...(prev.logs || [])].slice(0, 500) }));
+  }
+
   function handleSubmitComprobante(e) {
     if (e && e.preventDefault) e.preventDefault();
     if (!form.monto || !form.referencia || !form.fecha) return;
@@ -525,9 +540,11 @@ function Dashboard({ data, setData, tab, setTab, saving, error, setError, sessio
           c.id === editingComprobanteId ? { ...c, ...form, monto: Number(form.monto), comisionManual } : c
         ),
       });
+      registrarLog("Editó comprobante", `Ref. ${form.referencia} · ${money(Number(form.monto))}`);
     } else {
       const nuevo = { ...form, id: "c" + Date.now(), monto: Number(form.monto), comisionManual };
       updateData({ comprobantes: [nuevo, ...comprobantes] });
+      registrarLog("Registró comprobante", `Ref. ${form.referencia} · ${money(Number(form.monto))}`);
     }
     setEditingComprobanteId(null);
     setShowForm(false);
@@ -542,35 +559,43 @@ function Dashboard({ data, setData, tab, setTab, saving, error, setError, sessio
   }
 
   function deleteComprobante(id) {
+    const c = comprobantes.find((x) => x.id === id);
     updateData({ comprobantes: comprobantes.filter((c) => c.id !== id) });
+    registrarLog("Eliminó comprobante", c ? `Ref. ${c.referencia} · ${money(c.monto)}` : id);
   }
 
   function registrarEntrega(repartidorId, monto, nota, fecha) {
     const nueva = { id: "e" + Date.now(), repartidorId, monto: Number(monto), fecha: fecha || new Date().toISOString().split("T")[0], nota: nota || "" };
     updateData({ entregas: [nueva, ...entregas] });
+    registrarLog("Registró pago a repartidor", `${money(monto)}${nota ? " · " + nota : ""}`);
   }
 
   function deleteEntrega(id) {
     updateData({ entregas: entregas.filter((e) => e.id !== id) });
+    registrarLog("Eliminó pago a repartidor", id);
   }
 
   function addFondo(repartidorId, monto, concepto, tipo, fecha) {
     const nuevo = { id: "f" + Date.now(), repartidorId, monto: Number(monto), concepto: concepto || "", tipo, fecha: fecha || new Date().toISOString().split("T")[0] };
     updateData({ fondos: [nuevo, ...fondos] });
+    registrarLog(tipo === "entregado" ? "Entregó fondo" : "Registró fondo rendido", `${money(monto)}${concepto ? " · " + concepto : ""}`);
   }
 
   function deleteFondo(id) {
     updateData({ fondos: fondos.filter((f) => f.id !== id) });
+    registrarLog("Eliminó movimiento de fondo", id);
   }
 
   function addDeudor(nombre, telefono) {
     const nuevo = { id: "d" + Date.now(), nombre, telefono: telefono || "" };
     updateData({ deudores: [...deudores, nuevo] });
+    registrarLog("Registró cliente con deuda", nombre);
     return nuevo;
   }
 
   function updateDeudor(id, patch) {
     updateData({ deudores: deudores.map((d) => (d.id === id ? { ...d, ...patch } : d)) });
+    registrarLog("Editó cliente", patch.nombre || id);
   }
 
   function deleteDeudor(id) {
@@ -579,16 +604,21 @@ function Dashboard({ data, setData, tab, setTab, saving, error, setError, sessio
       setError("Este cliente tiene movimientos de deuda registrados. Elimínalos primero.");
       return;
     }
+    const d = deudores.find((x) => x.id === id);
     updateData({ deudores: deudores.filter((d) => d.id !== id) });
+    registrarLog("Eliminó cliente con deuda", d ? d.nombre : id);
   }
 
   function addMovimientoDeuda(deudorId, monto, tipo, concepto, fecha) {
     const nuevo = { id: "m" + Date.now(), deudorId, monto: Number(monto), tipo, concepto: concepto || "", fecha: fecha || new Date().toISOString().split("T")[0] };
     updateData({ movimientosDeuda: [nuevo, ...movimientosDeuda] });
+    const cliente = deudores.find((d) => d.id === deudorId);
+    registrarLog(tipo === "cargo" ? "Registró deuda nueva" : "Registró pago de cliente", `${cliente ? cliente.nombre + " · " : ""}${money(monto)}${concepto ? " · " + concepto : ""}`);
   }
 
   function deleteMovimientoDeuda(id) {
     updateData({ movimientosDeuda: movimientosDeuda.filter((m) => m.id !== id) });
+    registrarLog("Eliminó movimiento de deuda", id);
   }
 
   function abrirCaja(montoInicial, nota, fecha) {
@@ -604,6 +634,7 @@ function Dashboard({ data, setData, tab, setTab, saving, error, setError, sessio
       fechaCierre: null,
     };
     updateData({ turnosCaja: [nuevo, ...turnosCaja] });
+    registrarLog("Abrió caja", money(montoInicial));
   }
 
   function cerrarCaja(id, montoFinal, nota, fecha) {
@@ -614,18 +645,22 @@ function Dashboard({ data, setData, tab, setTab, saving, error, setError, sessio
           : t
       ),
     });
+    registrarLog("Cerró caja", money(montoFinal));
   }
 
   function deleteTurnoCaja(id) {
     updateData({ turnosCaja: turnosCaja.filter((t) => t.id !== id) });
+    registrarLog("Eliminó turno de caja", id);
   }
 
   function addRepartidor(nombre, comisionPct) {
     updateData({ repartidores: [...repartidores, { id: "r" + Date.now(), nombre, comisionPct: Number(comisionPct) }] });
+    registrarLog("Agregó repartidor", nombre);
   }
 
   function updateRepartidor(id, patch) {
     updateData({ repartidores: repartidores.map((r) => (r.id === id ? { ...r, ...patch } : r)) });
+    registrarLog("Editó repartidor", id);
   }
 
   function deleteRepartidor(id) {
@@ -634,17 +669,21 @@ function Dashboard({ data, setData, tab, setTab, saving, error, setError, sessio
       setError("Este repartidor tiene comprobantes registrados. Elimínalos primero o reasígnalos.");
       return;
     }
+    const r = repartidores.find((x) => x.id === id);
     updateData({ repartidores: repartidores.filter((r) => r.id !== id) });
+    registrarLog("Eliminó repartidor", r ? r.nombre : id);
   }
 
   function addBeneficiario(nombre) {
     const nuevo = { id: "b" + Date.now(), nombre };
     updateData({ beneficiarios: [...beneficiarios, nuevo] });
+    registrarLog("Agregó beneficiario", nombre);
     return nuevo;
   }
 
   function updateBeneficiario(id, patch) {
     updateData({ beneficiarios: beneficiarios.map((b) => (b.id === id ? { ...b, ...patch } : b)) });
+    registrarLog("Editó beneficiario", patch.nombre || id);
   }
 
   function deleteBeneficiario(id) {
@@ -653,27 +692,34 @@ function Dashboard({ data, setData, tab, setTab, saving, error, setError, sessio
       setError("Este beneficiario tiene comprobantes o gastos vinculados. Elimínalos o reasígnalos primero.");
       return;
     }
+    const b = beneficiarios.find((x) => x.id === id);
     updateData({ beneficiarios: beneficiarios.filter((b) => b.id !== id) });
+    registrarLog("Eliminó beneficiario", b ? b.nombre : id);
   }
 
   function addGasto(gasto) {
     updateData({ gastos: [{ ...gasto, id: "g" + Date.now(), monto: Number(gasto.monto) }, ...gastos] });
+    registrarLog("Registró gasto", `${gasto.concepto || ""} · ${money(gasto.monto)}`);
   }
 
   function deleteGasto(id) {
     updateData({ gastos: gastos.filter((g) => g.id !== id) });
+    registrarLog("Eliminó gasto", id);
   }
 
   function addUsuario(u) {
     updateData({ usuarios: [...data.usuarios, { ...u, id: "u" + Date.now() }] });
+    registrarLog("Creó usuario", `${u.nombre} (${u.rol})`);
   }
 
   function updateEmpresa(patch) {
     updateData({ empresa: { ...data.empresa, ...patch } });
+    registrarLog("Editó datos de la empresa", patch.nombre || "");
   }
 
   function updateUsuario(id, patch) {
     updateData({ usuarios: data.usuarios.map((u) => (u.id === id ? { ...u, ...patch } : u)) });
+    registrarLog("Editó usuario", id);
   }
 
   function deleteUsuario(id) {
@@ -686,7 +732,9 @@ function Dashboard({ data, setData, tab, setTab, saving, error, setError, sessio
       setError("No puedes eliminar tu propio usuario mientras tienes la sesión iniciada.");
       return;
     }
+    const u = data.usuarios.find((x) => x.id === id);
     updateData({ usuarios: data.usuarios.filter((u) => u.id !== id) });
+    registrarLog("Eliminó usuario", u ? u.nombre : id);
   }
 
   return (
@@ -894,6 +942,8 @@ function Dashboard({ data, setData, tab, setTab, saving, error, setError, sessio
             updateEmpresa={updateEmpresa}
           />
         )}
+
+        {tab === "actividad" && isAdmin && <Actividad logs={logs} />}
       </main>
     </div>
   );
@@ -1025,24 +1075,26 @@ function MiCuenta({ repartidor, comprobantes }) {
 function Comprobantes({ comprobantes, repartidores, beneficiarios, addBeneficiario, showForm, setShowForm, form, setForm, handleSubmit, deleteComprobante, startEdit, editingComprobanteId, dupWarning, setDupWarning }) {
   const nombreRepartidor = (id) => repartidores.find((r) => r.id === id)?.nombre || "—";
   const [query, setQuery] = useState("");
+  const [filtroFecha, setFiltroFecha] = useState("");
   const [nuevoBeneficiario, setNuevoBeneficiario] = useState("");
   const [creandoBeneficiario, setCreandoBeneficiario] = useState(false);
 
   const filtrados = useMemo(() => {
     const q = query.trim().toLowerCase();
-    if (!q) return comprobantes;
     return comprobantes.filter((c) => {
       const rep = nombreRepartidor(c.repartidorId).toLowerCase();
-      return (
+      const coincideTexto =
+        !q ||
         c.referencia.toLowerCase().includes(q) ||
         (c.beneficiario || "").toLowerCase().includes(q) ||
         (c.banco || "").toLowerCase().includes(q) ||
         (c.nota || "").toLowerCase().includes(q) ||
         rep.includes(q) ||
-        String(c.monto).includes(q)
-      );
+        String(c.monto).includes(q);
+      const coincideFecha = !filtroFecha || (c.fecha && c.fecha.startsWith(filtroFecha));
+      return coincideTexto && coincideFecha;
     });
-  }, [query, comprobantes, repartidores]);
+  }, [query, filtroFecha, comprobantes, repartidores]);
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
@@ -1073,9 +1125,27 @@ function Comprobantes({ comprobantes, repartidores, beneficiarios, addBeneficiar
         )}
       </div>
 
-      {query && (
+      <div style={{ display: "flex", gap: 10, alignItems: "end", flexWrap: "wrap" }}>
+        <div style={{ flex: "1 1 220px" }}>
+          <Field label="Ver solo los de un día específico">
+            <DateField value={filtroFecha} onChange={setFiltroFecha} />
+          </Field>
+        </div>
+        {filtroFecha && (
+          <button
+            onClick={() => setFiltroFecha("")}
+            style={{ background: "none", border: "1px solid rgba(255,255,255,0.14)", color: "#A99C8C", borderRadius: 8, padding: "9px 12px", fontWeight: 600, fontSize: 12.5, height: 38 }}
+          >
+            Quitar fecha
+          </button>
+        )}
+      </div>
+
+      {(query || filtroFecha) && (
         <div style={{ fontSize: 12.5, color: "#A99C8C" }}>
-          {filtrados.length} resultado{filtrados.length !== 1 ? "s" : ""} para "{query}"
+          {filtrados.length} resultado{filtrados.length !== 1 ? "s" : ""}
+          {query ? ` para "${query}"` : ""}
+          {filtroFecha ? ` del día seleccionado` : ""}
         </div>
       )}
 
@@ -2705,6 +2775,69 @@ function Caja({ turnosCaja, abrirCaja, cerrarCaja, deleteTurnoCaja }) {
           })}
         </div>
       </Card>
+    </div>
+  );
+}
+
+function Actividad({ logs }) {
+  const [query, setQuery] = useState("");
+
+  const filtrados = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return logs;
+    return logs.filter(
+      (l) =>
+        l.usuarioNombre.toLowerCase().includes(q) ||
+        l.accion.toLowerCase().includes(q) ||
+        (l.detalle || "").toLowerCase().includes(q)
+    );
+  }, [query, logs]);
+
+  function formatFechaHora(iso) {
+    try {
+      const d = new Date(iso);
+      const fecha = `${String(d.getDate()).padStart(2, "0")} ${MESES_ABREV[d.getMonth()]} ${d.getFullYear()}`;
+      const hora = d.toLocaleTimeString("es-DO", { hour: "2-digit", minute: "2-digit" });
+      return `${fecha}, ${hora}`;
+    } catch {
+      return iso;
+    }
+  }
+
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+      <div className="display" style={{ fontWeight: 700, fontSize: 18 }}>Registro de actividad</div>
+      <div style={{ fontSize: 12.5, color: "#A99C8C" }}>
+        Aquí queda anotado cada registro, edición o eliminación que hace cada usuario dentro del sistema, con fecha y hora.
+      </div>
+
+      <div style={{ position: "relative" }}>
+        <Search size={16} color="#A99C8C" style={{ position: "absolute", left: 12, top: "50%", transform: "translateY(-50%)", pointerEvents: "none" }} />
+        <input
+          value={query}
+          onChange={(e) => setQuery(e.target.value)}
+          placeholder="Buscar por usuario, acción o detalle…"
+          style={{ ...inputStyle, width: "100%", padding: "11px 12px 11px 36px", fontSize: 14 }}
+        />
+      </div>
+
+      {logs.length === 0 && <Card style={{ textAlign: "center", color: "#A99C8C", fontSize: 13.5 }}>Todavía no hay actividad registrada.</Card>}
+      {logs.length > 0 && filtrados.length === 0 && <Card style={{ textAlign: "center", color: "#A99C8C", fontSize: 13.5 }}>No se encontró actividad con "{query}".</Card>}
+
+      <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+        {filtrados.map((l) => (
+          <div key={l.id} style={{ background: "rgba(255,255,255,0.03)", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 10, padding: "10px 14px" }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
+              <div style={{ fontSize: 13.5 }}>
+                <span style={{ fontWeight: 700, color: "#F97316" }}>{l.usuarioNombre}</span>
+                <span style={{ color: "#C9BFB2" }}> {l.accion}</span>
+              </div>
+              <span style={{ fontSize: 11.5, color: "#A99C8C" }}>{formatFechaHora(l.fecha)}</span>
+            </div>
+            {l.detalle && <div style={{ fontSize: 12, color: "#A99C8C", marginTop: 3 }}>{l.detalle}</div>}
+          </div>
+        ))}
+      </div>
     </div>
   );
 }
