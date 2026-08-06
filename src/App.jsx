@@ -561,7 +561,9 @@ function Dashboard({ data, setData, tab, setTab, saving, error, setError, sessio
   }
 
   function addDeudor(nombre, telefono) {
-    updateData({ deudores: [...deudores, { id: "d" + Date.now(), nombre, telefono: telefono || "" }] });
+    const nuevo = { id: "d" + Date.now(), nombre, telefono: telefono || "" };
+    updateData({ deudores: [...deudores, nuevo] });
+    return nuevo;
   }
 
   function updateDeudor(id, patch) {
@@ -671,7 +673,7 @@ function Dashboard({ data, setData, tab, setTab, saving, error, setError, sessio
 
       <header style={{ background: "#1C140E", padding: "24px 20px 60px", position: "relative", overflow: "hidden" }}>
         <div style={{ position: "absolute", inset: 0, backgroundImage: "repeating-linear-gradient(90deg, transparent, transparent 39px, rgba(255,255,255,0.03) 40px)" }} />
-        <div style={{ maxWidth: 980, margin: "0 auto", position: "relative" }}>
+        <div style={{ maxWidth: 1400, margin: "0 auto", position: "relative" }}>
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, marginBottom: 6 }}>
             <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
               <div style={{ width: 34, height: 34, borderRadius: 8, background: "#F97316", display: "flex", alignItems: "center", justifyContent: "center" }}>
@@ -703,7 +705,7 @@ function Dashboard({ data, setData, tab, setTab, saving, error, setError, sessio
         </div>
       </header>
 
-      <div style={{ maxWidth: 980, margin: "-34px auto 0", padding: "0 20px", position: "relative" }}>
+      <div style={{ maxWidth: 1400, margin: "-34px auto 0", padding: "0 20px", position: "relative" }}>
         <nav style={{ display: "flex", gap: 6, background: "rgba(255,255,255,0.045)", borderRadius: 14, padding: 6, boxShadow: "0 8px 24px rgba(18,32,61,0.12)", border: "1px solid rgba(255,255,255,0.08)" }}>
           {(isAdmin ? TABS : TABS.filter((t) => t.id === "resumen")).map((t) => {
             const Icon = t.icon;
@@ -736,7 +738,7 @@ function Dashboard({ data, setData, tab, setTab, saving, error, setError, sessio
         </nav>
       </div>
 
-      <main style={{ maxWidth: 980, margin: "0 auto", padding: "24px 20px 80px" }}>
+      <main style={{ maxWidth: 1400, margin: "0 auto", padding: "24px 20px 80px" }}>
         {error && (
           <Card style={{ borderColor: "rgba(248,113,113,0.35)", background: "rgba(248,113,113,0.10)", marginBottom: 16, display: "flex", justifyContent: "space-between", alignItems: "center" }}>
             <span style={{ color: "#F87171", fontSize: 13.5, fontWeight: 600 }}>{error}</span>
@@ -2233,9 +2235,20 @@ function Deudores({ porDeudor, movimientosDeuda, addDeudor, updateDeudor, delete
   const [showAdd, setShowAdd] = useState(false);
   const [nuevo, setNuevo] = useState({ nombre: "", telefono: "" });
   const [abierto, setAbierto] = useState(null);
-  const [movForm, setMovForm] = useState({ monto: "", concepto: "" });
+  const [movForm, setMovForm] = useState({ monto: "", concepto: "", fecha: new Date().toISOString().split("T")[0] });
   const [editingId, setEditingId] = useState(null);
   const [editNombre, setEditNombre] = useState("");
+
+  // Formulario rápido: registrar deuda o pago a un cliente ya guardado, sin buscar su tarjeta
+  const [rapido, setRapido] = useState({ deudorId: "", monto: "", concepto: "", fecha: new Date().toISOString().split("T")[0] });
+  const [creandoCliente, setCreandoCliente] = useState(false);
+  const [nuevoClienteRapido, setNuevoClienteRapido] = useState("");
+
+  function registrarRapido(tipo) {
+    if (!rapido.deudorId || !rapido.monto) return;
+    addMovimientoDeuda(rapido.deudorId, rapido.monto, tipo, rapido.concepto, rapido.fecha);
+    setRapido({ deudorId: rapido.deudorId, monto: "", concepto: "", fecha: new Date().toISOString().split("T")[0] });
+  }
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
@@ -2276,6 +2289,84 @@ function Deudores({ porDeudor, movimientosDeuda, addDeudor, updateDeudor, delete
               Agregar
             </button>
           </form>
+        </Card>
+      )}
+
+      {porDeudor.length > 0 && (
+        <Card>
+          <div style={{ fontWeight: 700, fontSize: 14, marginBottom: 12 }}>Registrar deuda o pago rápido</div>
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+            <Field label="Cliente">
+              {creandoCliente ? (
+                <div style={{ display: "flex", gap: 6 }}>
+                  <input
+                    autoFocus
+                    placeholder="Nombre del nuevo cliente"
+                    value={nuevoClienteRapido}
+                    onChange={(e) => setNuevoClienteRapido(e.target.value)}
+                    style={{ ...inputStyle, flex: 1 }}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (!nuevoClienteRapido.trim()) return;
+                      const creado = addDeudor(nuevoClienteRapido.trim(), "");
+                      setRapido({ ...rapido, deudorId: creado.id });
+                      setNuevoClienteRapido("");
+                      setCreandoCliente(false);
+                    }}
+                    style={{ background: "#F97316", color: "#fff", border: "none", borderRadius: 8, padding: "0 12px", fontWeight: 600, fontSize: 13 }}
+                  >
+                    Crear
+                  </button>
+                  <button type="button" onClick={() => setCreandoCliente(false)} style={{ background: "none", border: "1px solid rgba(255,255,255,0.14)", borderRadius: 8, padding: "0 10px", color: "#A99C8C" }}>
+                    <X size={14} />
+                  </button>
+                </div>
+              ) : (
+                <select
+                  value={rapido.deudorId}
+                  onChange={(e) => {
+                    if (e.target.value === "__nuevo__") {
+                      setCreandoCliente(true);
+                      return;
+                    }
+                    setRapido({ ...rapido, deudorId: e.target.value });
+                  }}
+                  style={inputStyle}
+                >
+                  <option value="">Selecciona…</option>
+                  {porDeudor.map((d) => (
+                    <option key={d.id} value={d.id}>{d.nombre}</option>
+                  ))}
+                  <option value="__nuevo__">+ Registrar nuevo cliente</option>
+                </select>
+              )}
+            </Field>
+            <Field label="Fecha">
+              <DateField value={rapido.fecha} onChange={(v) => setRapido({ ...rapido, fecha: v })} />
+            </Field>
+            <Field label="Monto">
+              <input type="number" placeholder="Monto" value={rapido.monto} onChange={(e) => setRapido({ ...rapido, monto: e.target.value })} style={inputStyle} />
+            </Field>
+            <Field label="Nota">
+              <input placeholder="ej. pedido a crédito" value={rapido.concepto} onChange={(e) => setRapido({ ...rapido, concepto: e.target.value })} style={inputStyle} />
+            </Field>
+          </div>
+          <div style={{ display: "flex", gap: 8, marginTop: 12 }}>
+            <button
+              onClick={() => registrarRapido("cargo")}
+              style={{ background: "#F87171", color: "#1C140E", border: "none", borderRadius: 8, padding: "9px 14px", fontWeight: 700, fontSize: 13 }}
+            >
+              + Nueva deuda
+            </button>
+            <button
+              onClick={() => registrarRapido("pago")}
+              style={{ background: "none", border: "1px solid #34D399", color: "#34D399", borderRadius: 8, padding: "9px 14px", fontWeight: 600, fontSize: 13 }}
+            >
+              Registrar pago
+            </button>
+          </div>
         </Card>
       )}
 
@@ -2348,16 +2439,19 @@ function Deudores({ porDeudor, movimientosDeuda, addDeudor, updateDeudor, delete
                 />
                 <input
                   type="text"
-                  placeholder="Concepto (ej. pedido a crédito)"
+                  placeholder="Nota (ej. pedido a crédito)"
                   value={movForm.concepto}
                   onChange={(e) => setMovForm({ ...movForm, concepto: e.target.value })}
                   style={{ ...inputStyle, flex: "1 1 160px" }}
                 />
+                <div style={{ flex: "1 1 160px" }}>
+                  <DateField value={movForm.fecha} onChange={(d2) => setMovForm({ ...movForm, fecha: d2 })} />
+                </div>
                 <button
                   onClick={() => {
                     if (!movForm.monto) return;
-                    addMovimientoDeuda(d.id, movForm.monto, "cargo", movForm.concepto);
-                    setMovForm({ monto: "", concepto: "" });
+                    addMovimientoDeuda(d.id, movForm.monto, "cargo", movForm.concepto, movForm.fecha);
+                    setMovForm({ monto: "", concepto: "", fecha: new Date().toISOString().split("T")[0] });
                   }}
                   style={{ background: "#F87171", color: "#1C140E", border: "none", borderRadius: 8, padding: "9px 12px", fontWeight: 700, fontSize: 12.5 }}
                 >
@@ -2366,8 +2460,8 @@ function Deudores({ porDeudor, movimientosDeuda, addDeudor, updateDeudor, delete
                 <button
                   onClick={() => {
                     if (!movForm.monto) return;
-                    addMovimientoDeuda(d.id, movForm.monto, "pago", movForm.concepto);
-                    setMovForm({ monto: "", concepto: "" });
+                    addMovimientoDeuda(d.id, movForm.monto, "pago", movForm.concepto, movForm.fecha);
+                    setMovForm({ monto: "", concepto: "", fecha: new Date().toISOString().split("T")[0] });
                   }}
                   style={{ background: "none", border: "1px solid #34D399", color: "#34D399", borderRadius: 8, padding: "9px 12px", fontWeight: 600, fontSize: 12.5 }}
                 >
