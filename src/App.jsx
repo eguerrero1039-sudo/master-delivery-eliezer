@@ -1,5 +1,5 @@
 import { useState, useMemo, useEffect } from "react";
-import { AlertTriangle, Plus, Receipt, Users, User, Lock, Wallet, TrendingUp, X, ChevronRight, ChevronLeft, Trash2, Pencil, Loader2, Search, Shield, ArrowLeft, Calendar, Clock, UserCheck, Building2, Phone, History, Banknote } from "lucide-react";
+import { AlertTriangle, Plus, Receipt, Users, User, Lock, Wallet, TrendingUp, X, ChevronRight, ChevronLeft, Trash2, Pencil, Loader2, Search, Shield, ArrowLeft, Calendar, Clock, UserCheck, Building2, Phone, History, Banknote, CreditCard } from "lucide-react";
 import { doc, getDoc, setDoc } from "firebase/firestore";
 import { db } from "./firebase";
 
@@ -66,6 +66,8 @@ const seedData = {
   ],
   entregas: [],
   fondos: [],
+  deudores: [],
+  movimientosDeuda: [],
 };
 
 function normalizeData(parsed) {
@@ -112,6 +114,8 @@ function normalizeData(parsed) {
     gastos: Array.isArray(parsed.gastos) ? parsed.gastos : [],
     entregas,
     fondos: Array.isArray(parsed.fondos) ? parsed.fondos : [],
+    deudores: Array.isArray(parsed.deudores) ? parsed.deudores : [],
+    movimientosDeuda: Array.isArray(parsed.movimientosDeuda) ? parsed.movimientosDeuda : [],
   };
 }
 
@@ -130,6 +134,7 @@ const TABS = [
   { id: "repartidores", label: "Repartidores", icon: Users },
   { id: "pagos", label: "Historial de pagos", icon: History },
   { id: "beneficiarios", label: "Beneficiarios", icon: UserCheck },
+  { id: "deudores", label: "Clientes con deuda", icon: CreditCard },
   { id: "gastos", label: "Gastos", icon: Wallet },
   { id: "usuarios", label: "Usuarios", icon: Shield },
 ];
@@ -441,7 +446,7 @@ const errStyle = {
 };
 
 function Dashboard({ data, setData, tab, setTab, saving, error, setError, session, onLogout }) {
-  const { repartidores, comprobantes, gastos, entregas, beneficiarios, fondos } = data;
+  const { repartidores, comprobantes, gastos, entregas, beneficiarios, fondos, deudores, movimientosDeuda } = data;
   const [showForm, setShowForm] = useState(false);
   const [dupWarning, setDupWarning] = useState(null);
   const [editingComprobanteId, setEditingComprobanteId] = useState(null);
@@ -476,41 +481,54 @@ function Dashboard({ data, setData, tab, setTab, saving, error, setError, sessio
       const cantidadComprobantes = comprobantes.filter((c) => c.beneficiarioId === b.id && !c.duplicado).length;
       return { ...b, ingresos, gastos: gastosVinculados, neto: ingresos - gastosVinculados, cantidadComprobantes };
     });
+    const porDeudor = deudores.map((d) => {
+      const misMovimientos = movimientosDeuda.filter((m) => m.deudorId === d.id);
+      const totalCargos = misMovimientos.filter((m) => m.tipo === "cargo").reduce((s, m) => s + Number(m.monto), 0);
+      const totalPagos = misMovimientos.filter((m) => m.tipo === "pago").reduce((s, m) => s + Number(m.monto), 0);
+      const saldo = totalCargos - totalPagos;
+      return { ...d, totalCargos, totalPagos, saldo, cantidadMovimientos: misMovimientos.length };
+    });
     const totalCobradoGeneral = porRepartidor.reduce((s, r) => s + r.totalCobrado, 0);
     const totalComisiones = porRepartidor.reduce((s, r) => s + r.comision, 0);
     const totalGastos = gastos.reduce((s, g) => s + Number(g.monto), 0);
     const totalDuplicados = comprobantes.filter((c) => c.duplicado).reduce((s, c) => s + Number(c.monto), 0);
     const pendientePagar = porRepartidor.reduce((s, r) => s + Math.max(r.saldo, 0), 0);
     const totalFondosPendientes = porRepartidor.reduce((s, r) => s + Math.max(r.fondoPendiente, 0), 0);
-    return { porRepartidor, porBeneficiario, totalCobradoGeneral, totalComisiones, totalGastos, totalDuplicados, pendientePagar, totalFondosPendientes };
-  }, [repartidores, beneficiarios, comprobantes, entregas, gastos, fondos]);
+    const totalDeudaPendiente = porDeudor.reduce((s, d) => s + Math.max(d.saldo, 0), 0);
+    return { porRepartidor, porBeneficiario, porDeudor, totalCobradoGeneral, totalComisiones, totalGastos, totalDuplicados, pendientePagar, totalFondosPendientes, totalDeudaPendiente };
+  }, [repartidores, beneficiarios, deudores, movimientosDeuda, comprobantes, entregas, gastos, fondos]);
 
   function updateData(patch) {
     setData((prev) => ({ ...prev, ...patch }));
   }
 
   function handleSubmitComprobante(e) {
-    e.preventDefault();
+    if (e && e.preventDefault) e.preventDefault();
     if (!form.monto || !form.referencia || !form.fecha) return;
     const comisionManual = form.comisionManual === "" || form.comisionManual === null || form.comisionManual === undefined ? null : Number(form.comisionManual);
+    const dup = isDuplicate(form, comprobantes, editingComprobanteId);
+
+    if (dup) {
+      const existente = comprobantes.find(
+        (c) => c.id !== editingComprobanteId && c.referencia.trim().toLowerCase() === form.referencia.trim().toLowerCase()
+      );
+      setDupWarning({ ...form, monto: Number(form.monto), existente });
+      return;
+    }
 
     if (editingComprobanteId) {
-      const dup = isDuplicate(form, comprobantes, editingComprobanteId);
       updateData({
         comprobantes: comprobantes.map((c) =>
-          c.id === editingComprobanteId ? { ...c, ...form, monto: Number(form.monto), comisionManual, duplicado: dup } : c
+          c.id === editingComprobanteId ? { ...c, ...form, monto: Number(form.monto), comisionManual } : c
         ),
       });
-      if (dup) setDupWarning({ ...form, monto: Number(form.monto) });
-      setEditingComprobanteId(null);
-      setShowForm(false);
     } else {
-      const dup = isDuplicate(form, comprobantes);
-      const nuevo = { ...form, id: "c" + Date.now(), monto: Number(form.monto), comisionManual, duplicado: dup };
+      const nuevo = { ...form, id: "c" + Date.now(), monto: Number(form.monto), comisionManual };
       updateData({ comprobantes: [nuevo, ...comprobantes] });
-      if (dup) setDupWarning(nuevo);
-      else setShowForm(false);
     }
+    setEditingComprobanteId(null);
+    setShowForm(false);
+    setDupWarning(null);
     setForm(emptyForm);
   }
 
@@ -522,10 +540,6 @@ function Dashboard({ data, setData, tab, setTab, saving, error, setError, sessio
 
   function deleteComprobante(id) {
     updateData({ comprobantes: comprobantes.filter((c) => c.id !== id) });
-  }
-
-  function toggleDuplicado(id) {
-    updateData({ comprobantes: comprobantes.map((c) => (c.id === id ? { ...c, duplicado: !c.duplicado } : c)) });
   }
 
   function registrarEntrega(repartidorId, monto, nota, fecha) {
@@ -544,6 +558,32 @@ function Dashboard({ data, setData, tab, setTab, saving, error, setError, sessio
 
   function deleteFondo(id) {
     updateData({ fondos: fondos.filter((f) => f.id !== id) });
+  }
+
+  function addDeudor(nombre, telefono) {
+    updateData({ deudores: [...deudores, { id: "d" + Date.now(), nombre, telefono: telefono || "" }] });
+  }
+
+  function updateDeudor(id, patch) {
+    updateData({ deudores: deudores.map((d) => (d.id === id ? { ...d, ...patch } : d)) });
+  }
+
+  function deleteDeudor(id) {
+    const enUso = movimientosDeuda.some((m) => m.deudorId === id);
+    if (enUso) {
+      setError("Este cliente tiene movimientos de deuda registrados. Elimínalos primero.");
+      return;
+    }
+    updateData({ deudores: deudores.filter((d) => d.id !== id) });
+  }
+
+  function addMovimientoDeuda(deudorId, monto, tipo, concepto, fecha) {
+    const nuevo = { id: "m" + Date.now(), deudorId, monto: Number(monto), tipo, concepto: concepto || "", fecha: fecha || new Date().toISOString().split("T")[0] };
+    updateData({ movimientosDeuda: [nuevo, ...movimientosDeuda] });
+  }
+
+  function deleteMovimientoDeuda(id) {
+    updateData({ movimientosDeuda: movimientosDeuda.filter((m) => m.id !== id) });
   }
 
   function addRepartidor(nombre, comisionPct) {
@@ -731,7 +771,6 @@ function Dashboard({ data, setData, tab, setTab, saving, error, setError, sessio
             form={form}
             setForm={setForm}
             handleSubmit={handleSubmitComprobante}
-            toggleDuplicado={toggleDuplicado}
             deleteComprobante={deleteComprobante}
             startEdit={startEditComprobante}
             editingComprobanteId={editingComprobanteId}
@@ -763,6 +802,18 @@ function Dashboard({ data, setData, tab, setTab, saving, error, setError, sessio
             addBeneficiario={addBeneficiario}
             updateBeneficiario={updateBeneficiario}
             deleteBeneficiario={deleteBeneficiario}
+          />
+        )}
+
+        {tab === "deudores" && isAdmin && (
+          <Deudores
+            porDeudor={totales.porDeudor}
+            movimientosDeuda={movimientosDeuda}
+            addDeudor={addDeudor}
+            updateDeudor={updateDeudor}
+            deleteDeudor={deleteDeudor}
+            addMovimientoDeuda={addMovimientoDeuda}
+            deleteMovimientoDeuda={deleteMovimientoDeuda}
           />
         )}
 
@@ -887,7 +938,7 @@ function MiCuenta({ repartidor, comprobantes }) {
   );
 }
 
-function Comprobantes({ comprobantes, repartidores, beneficiarios, addBeneficiario, showForm, setShowForm, form, setForm, handleSubmit, toggleDuplicado, deleteComprobante, startEdit, editingComprobanteId, dupWarning, setDupWarning }) {
+function Comprobantes({ comprobantes, repartidores, beneficiarios, addBeneficiario, showForm, setShowForm, form, setForm, handleSubmit, deleteComprobante, startEdit, editingComprobanteId, dupWarning, setDupWarning }) {
   const nombreRepartidor = (id) => repartidores.find((r) => r.id === id)?.nombre || "—";
   const [query, setQuery] = useState("");
   const [nuevoBeneficiario, setNuevoBeneficiario] = useState("");
@@ -954,9 +1005,16 @@ function Comprobantes({ comprobantes, repartidores, beneficiarios, addBeneficiar
         <Card style={{ borderColor: "rgba(248,113,113,0.35)", background: "rgba(248,113,113,0.10)", display: "flex", gap: 12, alignItems: "flex-start" }}>
           <AlertTriangle size={20} color="#F87171" style={{ flexShrink: 0, marginTop: 2 }} />
           <div style={{ flex: 1 }}>
-            <div style={{ fontWeight: 700, fontSize: 14, color: "#F87171" }}>Posible pago duplicado</div>
+            <div style={{ fontWeight: 700, fontSize: 14, color: "#F87171" }}>No se puede registrar — referencia repetida</div>
             <div style={{ fontSize: 13, color: "#F87171", marginTop: 2 }}>
-              Ya existe un comprobante registrado con este mismo número de referencia. Se guardó marcado como duplicado para que no afecte los totales; revísalo en la lista de abajo antes de repartir el pago.
+              Ya existe un comprobante con la referencia <strong>{dupWarning.referencia}</strong>
+              {dupWarning.existente ? ` registrado a nombre de ${nombreRepartidor(dupWarning.existente.repartidorId)} el ${dupWarning.existente.fecha.replace("T", " ")} por ${money(dupWarning.existente.monto)}.` : "."}
+              {" "}Ese comprobante ya fue registrado y no puede volver a guardarse. Si el número de referencia está mal escrito, corrígelo e inténtalo de nuevo.
+            </div>
+            <div style={{ display: "flex", gap: 8, marginTop: 10 }}>
+              <button onClick={() => setDupWarning(null)} style={{ fontSize: 12, fontWeight: 600, color: "#A99C8C", background: "none", border: "1px solid rgba(255,255,255,0.14)", borderRadius: 7, padding: "6px 10px" }}>
+                Entendido
+              </button>
             </div>
           </div>
           <button onClick={() => setDupWarning(null)} style={{ background: "none", border: "none", color: "#F87171" }}>
@@ -1123,12 +1181,6 @@ function Comprobantes({ comprobantes, repartidores, beneficiarios, addBeneficiar
               </div>
             </div>
             <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
-              <button
-                onClick={() => toggleDuplicado(c.id)}
-                style={{ fontSize: 12, fontWeight: 600, color: c.duplicado ? "#F97316" : "#F87171", background: "none", border: "1px solid currentColor", borderRadius: 7, padding: "6px 10px", whiteSpace: "nowrap" }}
-              >
-                {c.duplicado ? "Marcar válido" : "Marcar duplicado"}
-              </button>
               <button onClick={() => startEdit(c)} style={iconBtnStyle} title="Editar">
                 <Pencil size={14} />
               </button>
@@ -2078,16 +2130,20 @@ function Beneficiarios({ porBeneficiario, addBeneficiario, updateBeneficiario, d
 
 function HistorialPagos({ entregas, comprobantes, repartidores, deleteEntrega }) {
   const [query, setQuery] = useState("");
+  const [desde, setDesde] = useState("");
+  const [hasta, setHasta] = useState("");
   const nombreRepartidor = (id) => repartidores.find((r) => r.id === id)?.nombre || "—";
 
   const filtrados = useMemo(() => {
     const q = query.trim().toLowerCase();
-    if (!q) return entregas;
     return entregas.filter((e) => {
       const rep = nombreRepartidor(e.repartidorId).toLowerCase();
-      return rep.includes(q) || (e.nota || "").toLowerCase().includes(q);
+      const coincideTexto = !q || rep.includes(q) || (e.nota || "").toLowerCase().includes(q);
+      const coincideDesde = !desde || (e.fecha && e.fecha >= desde);
+      const coincideHasta = !hasta || (e.fecha && e.fecha <= hasta);
+      return coincideTexto && coincideDesde && coincideHasta;
     });
-  }, [query, entregas, repartidores]);
+  }, [query, desde, hasta, entregas, repartidores]);
 
   const porMes = useMemo(() => {
     const grupos = {};
@@ -2106,6 +2162,7 @@ function HistorialPagos({ entregas, comprobantes, repartidores, deleteEntrega })
   }
 
   const totalGeneral = filtrados.reduce((s, e) => s + Number(e.monto), 0);
+  const hayFiltro = query || desde || hasta;
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
@@ -2124,8 +2181,25 @@ function HistorialPagos({ entregas, comprobantes, repartidores, deleteEntrega })
         />
       </div>
 
+      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr auto", gap: 10, alignItems: "end" }}>
+        <Field label="Desde">
+          <DateField value={desde} onChange={setDesde} />
+        </Field>
+        <Field label="Hasta">
+          <DateField value={hasta} onChange={setHasta} />
+        </Field>
+        {(desde || hasta) && (
+          <button
+            onClick={() => { setDesde(""); setHasta(""); }}
+            style={{ background: "none", border: "1px solid rgba(255,255,255,0.14)", color: "#A99C8C", borderRadius: 8, padding: "9px 12px", fontWeight: 600, fontSize: 12.5, height: 38 }}
+          >
+            Quitar fechas
+          </button>
+        )}
+      </div>
+
       {entregas.length === 0 && <Card style={{ textAlign: "center", color: "#A99C8C", fontSize: 13.5 }}>Todavía no has registrado pagos a repartidores.</Card>}
-      {entregas.length > 0 && filtrados.length === 0 && <Card style={{ textAlign: "center", color: "#A99C8C", fontSize: 13.5 }}>No se encontró ningún pago con "{query}".</Card>}
+      {entregas.length > 0 && filtrados.length === 0 && <Card style={{ textAlign: "center", color: "#A99C8C", fontSize: 13.5 }}>No se encontró ningún pago {hayFiltro ? "con esos filtros" : ""}.</Card>}
 
       {porMes.map(([mes, lista]) => {
         const subtotal = lista.reduce((s, e) => s + Number(e.monto), 0);
@@ -2151,6 +2225,179 @@ function HistorialPagos({ entregas, comprobantes, repartidores, deleteEntrega })
           </Card>
         );
       })}
+    </div>
+  );
+}
+
+function Deudores({ porDeudor, movimientosDeuda, addDeudor, updateDeudor, deleteDeudor, addMovimientoDeuda, deleteMovimientoDeuda }) {
+  const [showAdd, setShowAdd] = useState(false);
+  const [nuevo, setNuevo] = useState({ nombre: "", telefono: "" });
+  const [abierto, setAbierto] = useState(null);
+  const [movForm, setMovForm] = useState({ monto: "", concepto: "" });
+  const [editingId, setEditingId] = useState(null);
+  const [editNombre, setEditNombre] = useState("");
+
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+        <div className="display" style={{ fontWeight: 700, fontSize: 18 }}>Clientes con deuda</div>
+        <button
+          onClick={() => setShowAdd((s) => !s)}
+          style={{ display: "flex", alignItems: "center", gap: 6, background: "#1C140E", color: "#fff", border: "none", borderRadius: 9, padding: "9px 14px", fontWeight: 600, fontSize: 13.5 }}
+        >
+          {showAdd ? <X size={15} /> : <Plus size={15} />}
+          {showAdd ? "Cerrar" : "Nuevo cliente"}
+        </button>
+      </div>
+
+      <div style={{ fontSize: 12.5, color: "#A99C8C" }}>
+        Registra aquí los clientes que te quedan debiendo dinero. Cada vez que le fíes algo o te haga un pago, regístralo para llevar el saldo al día.
+      </div>
+
+      {showAdd && (
+        <Card>
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (!nuevo.nombre.trim()) return;
+              addDeudor(nuevo.nombre.trim(), nuevo.telefono.trim());
+              setNuevo({ nombre: "", telefono: "" });
+              setShowAdd(false);
+            }}
+            style={{ display: "grid", gridTemplateColumns: "1fr 1fr auto", gap: 10, alignItems: "end" }}
+          >
+            <Field label="Nombre del cliente">
+              <input required value={nuevo.nombre} onChange={(e) => setNuevo({ ...nuevo, nombre: e.target.value })} style={inputStyle} />
+            </Field>
+            <Field label="Teléfono (opcional)">
+              <input value={nuevo.telefono} onChange={(e) => setNuevo({ ...nuevo, telefono: e.target.value })} style={inputStyle} placeholder="809-000-0000" />
+            </Field>
+            <button type="submit" style={{ background: "#F97316", color: "#fff", border: "none", borderRadius: 8, padding: "9px 16px", fontWeight: 600, fontSize: 13, height: 38 }}>
+              Agregar
+            </button>
+          </form>
+        </Card>
+      )}
+
+      {porDeudor.length === 0 && (
+        <Card style={{ textAlign: "center", color: "#A99C8C", fontSize: 13.5 }}>Aún no hay clientes con deuda registrados.</Card>
+      )}
+
+      {porDeudor.map((d) => (
+        <Card key={d.id}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", flexWrap: "wrap", gap: 12 }}>
+            <div>
+              {editingId === d.id ? (
+                <div style={{ display: "flex", gap: 6 }}>
+                  <input value={editNombre} onChange={(e) => setEditNombre(e.target.value)} style={{ ...inputStyle, flex: 1 }} />
+                  <button
+                    onClick={() => { updateDeudor(d.id, { nombre: editNombre }); setEditingId(null); }}
+                    style={{ fontSize: 12, fontWeight: 600, color: "#F97316", background: "none", border: "1px solid currentColor", borderRadius: 6, padding: "3px 10px" }}
+                  >
+                    Guardar
+                  </button>
+                </div>
+              ) : (
+                <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                  <span style={{ fontWeight: 700, fontSize: 15.5 }}>{d.nombre}</span>
+                  <button onClick={() => { setEditingId(d.id); setEditNombre(d.nombre); }} style={{ ...iconBtnStyle, padding: "3px 5px" }} title="Editar nombre">
+                    <Pencil size={12} />
+                  </button>
+                </div>
+              )}
+              <div style={{ fontSize: 12.5, color: "#A99C8C", marginTop: 3 }}>
+                {d.telefono ? `${d.telefono} · ` : ""}{d.cantidadMovimientos} movimiento{d.cantidadMovimientos !== 1 ? "s" : ""}
+              </div>
+            </div>
+            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              <div
+                className="mono"
+                style={{
+                  fontWeight: 700,
+                  fontSize: 14,
+                  padding: "6px 12px",
+                  borderRadius: 20,
+                  background: d.saldo > 0 ? "rgba(248,113,113,0.14)" : "rgba(52,211,153,0.14)",
+                  color: d.saldo > 0 ? "#F87171" : "#34D399",
+                }}
+              >
+                {d.saldo > 0 ? `Debe ${money(d.saldo)}` : "Al día"}
+              </div>
+              <button onClick={() => deleteDeudor(d.id)} style={{ ...iconBtnStyle, color: "#D64545" }} title="Eliminar cliente">
+                <Trash2 size={14} />
+              </button>
+            </div>
+          </div>
+
+          <button
+            onClick={() => setAbierto(abierto === d.id ? null : d.id)}
+            style={{ fontSize: 12, fontWeight: 600, color: "#F97316", background: "none", border: "none", padding: "10px 0 0", cursor: "pointer" }}
+          >
+            {abierto === d.id ? "Ocultar historial" : "Ver historial y registrar movimiento"}
+          </button>
+
+          {abierto === d.id && (
+            <div style={{ marginTop: 10, borderTop: "1px solid rgba(255,255,255,0.08)", paddingTop: 12 }}>
+              <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 10 }}>
+                <input
+                  type="number"
+                  placeholder="Monto"
+                  value={movForm.monto}
+                  onChange={(e) => setMovForm({ ...movForm, monto: e.target.value })}
+                  style={{ ...inputStyle, flex: "1 1 100px" }}
+                />
+                <input
+                  type="text"
+                  placeholder="Concepto (ej. pedido a crédito)"
+                  value={movForm.concepto}
+                  onChange={(e) => setMovForm({ ...movForm, concepto: e.target.value })}
+                  style={{ ...inputStyle, flex: "1 1 160px" }}
+                />
+                <button
+                  onClick={() => {
+                    if (!movForm.monto) return;
+                    addMovimientoDeuda(d.id, movForm.monto, "cargo", movForm.concepto);
+                    setMovForm({ monto: "", concepto: "" });
+                  }}
+                  style={{ background: "#F87171", color: "#1C140E", border: "none", borderRadius: 8, padding: "9px 12px", fontWeight: 700, fontSize: 12.5 }}
+                >
+                  + Nueva deuda
+                </button>
+                <button
+                  onClick={() => {
+                    if (!movForm.monto) return;
+                    addMovimientoDeuda(d.id, movForm.monto, "pago", movForm.concepto);
+                    setMovForm({ monto: "", concepto: "" });
+                  }}
+                  style={{ background: "none", border: "1px solid #34D399", color: "#34D399", borderRadius: 8, padding: "9px 12px", fontWeight: 600, fontSize: 12.5 }}
+                >
+                  Registrar pago
+                </button>
+              </div>
+              <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                {movimientosDeuda.filter((m) => m.deudorId === d.id).length === 0 && (
+                  <div style={{ fontSize: 12, color: "#A99C8C" }}>Sin movimientos todavía.</div>
+                )}
+                {movimientosDeuda
+                  .filter((m) => m.deudorId === d.id)
+                  .map((m) => (
+                    <div key={m.id} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 12.5, background: "rgba(255,255,255,0.03)", borderRadius: 6, padding: "6px 10px" }}>
+                      <span>
+                        <span style={{ fontWeight: 700, color: m.tipo === "cargo" ? "#F87171" : "#34D399" }}>
+                          {m.tipo === "cargo" ? "Deuda nueva" : "Pago"}: {money(m.monto)}
+                        </span>
+                        {m.concepto ? ` · ${m.concepto}` : ""} · {m.fecha}
+                      </span>
+                      <button onClick={() => deleteMovimientoDeuda(m.id)} style={{ background: "none", border: "none", color: "#D64545" }}>
+                        <Trash2 size={12} />
+                      </button>
+                    </div>
+                  ))}
+              </div>
+            </div>
+          )}
+        </Card>
+      ))}
     </div>
   );
 }
