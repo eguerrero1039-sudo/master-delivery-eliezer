@@ -1,5 +1,5 @@
 import { useState, useMemo, useEffect } from "react";
-import { AlertTriangle, Plus, Receipt, Users, User, Lock, Wallet, TrendingUp, X, ChevronRight, ChevronLeft, Trash2, Pencil, Loader2, Search, Shield, ArrowLeft, Calendar, Clock, UserCheck, Building2, Phone, History, Banknote, CreditCard } from "lucide-react";
+import { AlertTriangle, Plus, Receipt, Users, User, Lock, Wallet, TrendingUp, X, ChevronRight, ChevronLeft, Trash2, Pencil, Loader2, Search, Shield, ArrowLeft, Calendar, Clock, UserCheck, Building2, Phone, History, Banknote, CreditCard, PiggyBank, Bell } from "lucide-react";
 import { doc, getDoc, setDoc } from "firebase/firestore";
 import { db } from "./firebase";
 
@@ -68,6 +68,7 @@ const seedData = {
   fondos: [],
   deudores: [],
   movimientosDeuda: [],
+  cierresCaja: [],
 };
 
 function normalizeData(parsed) {
@@ -116,6 +117,7 @@ function normalizeData(parsed) {
     fondos: Array.isArray(parsed.fondos) ? parsed.fondos : [],
     deudores: Array.isArray(parsed.deudores) ? parsed.deudores : [],
     movimientosDeuda: Array.isArray(parsed.movimientosDeuda) ? parsed.movimientosDeuda : [],
+    cierresCaja: Array.isArray(parsed.cierresCaja) ? parsed.cierresCaja : [],
   };
 }
 
@@ -135,6 +137,7 @@ const TABS = [
   { id: "pagos", label: "Historial de pagos", icon: History },
   { id: "beneficiarios", label: "Beneficiarios", icon: UserCheck },
   { id: "deudores", label: "Clientes con deuda", icon: CreditCard },
+  { id: "caja", label: "Caja", icon: PiggyBank },
   { id: "gastos", label: "Gastos", icon: Wallet },
   { id: "usuarios", label: "Usuarios", icon: Shield },
 ];
@@ -446,7 +449,7 @@ const errStyle = {
 };
 
 function Dashboard({ data, setData, tab, setTab, saving, error, setError, session, onLogout }) {
-  const { repartidores, comprobantes, gastos, entregas, beneficiarios, fondos, deudores, movimientosDeuda } = data;
+  const { repartidores, comprobantes, gastos, entregas, beneficiarios, fondos, deudores, movimientosDeuda, cierresCaja } = data;
   const [showForm, setShowForm] = useState(false);
   const [dupWarning, setDupWarning] = useState(null);
   const [editingComprobanteId, setEditingComprobanteId] = useState(null);
@@ -588,6 +591,15 @@ function Dashboard({ data, setData, tab, setTab, saving, error, setError, sessio
     updateData({ movimientosDeuda: movimientosDeuda.filter((m) => m.id !== id) });
   }
 
+  function addCierreCaja(monto, nota, fecha) {
+    const nuevo = { id: "cc" + Date.now(), monto: Number(monto), nota: nota || "", fecha: fecha || new Date().toISOString().split("T")[0], creado: new Date().toISOString() };
+    updateData({ cierresCaja: [nuevo, ...cierresCaja] });
+  }
+
+  function deleteCierreCaja(id) {
+    updateData({ cierresCaja: cierresCaja.filter((c) => c.id !== id) });
+  }
+
   function addRepartidor(nombre, comisionPct) {
     updateData({ repartidores: [...repartidores, { id: "r" + Date.now(), nombre, comisionPct: Number(comisionPct) }] });
   }
@@ -673,7 +685,7 @@ function Dashboard({ data, setData, tab, setTab, saving, error, setError, sessio
 
       <header style={{ background: "#1C140E", padding: "24px 20px 60px", position: "relative", overflow: "hidden" }}>
         <div style={{ position: "absolute", inset: 0, backgroundImage: "repeating-linear-gradient(90deg, transparent, transparent 39px, rgba(255,255,255,0.03) 40px)" }} />
-        <div style={{ maxWidth: 1400, margin: "0 auto", position: "relative" }}>
+        <div style={{ maxWidth: "100%", margin: "0 auto", position: "relative" }}>
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, marginBottom: 6 }}>
             <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
               <div style={{ width: 34, height: 34, borderRadius: 8, background: "#F97316", display: "flex", alignItems: "center", justifyContent: "center" }}>
@@ -705,17 +717,19 @@ function Dashboard({ data, setData, tab, setTab, saving, error, setError, sessio
         </div>
       </header>
 
-      <div style={{ maxWidth: 1400, margin: "-34px auto 0", padding: "0 20px", position: "relative" }}>
-        <nav style={{ display: "flex", gap: 6, background: "rgba(255,255,255,0.045)", borderRadius: 14, padding: 6, boxShadow: "0 8px 24px rgba(18,32,61,0.12)", border: "1px solid rgba(255,255,255,0.08)" }}>
+      <div style={{ maxWidth: "100%", margin: "-34px auto 0", padding: "0 32px", position: "relative" }}>
+        <nav style={{ display: "flex", gap: 6, background: "rgba(255,255,255,0.045)", borderRadius: 14, padding: 6, boxShadow: "0 8px 24px rgba(18,32,61,0.12)", border: "1px solid rgba(255,255,255,0.08)", flexWrap: "wrap" }}>
           {(isAdmin ? TABS : TABS.filter((t) => t.id === "resumen")).map((t) => {
             const Icon = t.icon;
             const active = tab === t.id;
+            const badge = t.id === "deudores" ? totales.porDeudor.filter((d) => d.saldo > 0).length : 0;
             return (
               <button
                 key={t.id}
                 onClick={() => setTab(t.id)}
                 style={{
-                  flex: 1,
+                  flex: "1 1 auto",
+                  position: "relative",
                   display: "flex",
                   alignItems: "center",
                   justifyContent: "center",
@@ -728,17 +742,40 @@ function Dashboard({ data, setData, tab, setTab, saving, error, setError, sessio
                   fontWeight: 600,
                   fontSize: 13.5,
                   transition: "all .15s",
+                  whiteSpace: "nowrap",
                 }}
               >
                 <Icon size={16} />
                 {t.label}
+                {badge > 0 && (
+                  <span
+                    style={{
+                      position: "absolute",
+                      top: 2,
+                      right: 2,
+                      background: "#F87171",
+                      color: "#1C140E",
+                      fontSize: 10,
+                      fontWeight: 800,
+                      borderRadius: 20,
+                      minWidth: 16,
+                      height: 16,
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "center",
+                      padding: "0 3px",
+                    }}
+                  >
+                    {badge}
+                  </span>
+                )}
               </button>
             );
           })}
         </nav>
       </div>
 
-      <main style={{ maxWidth: 1400, margin: "0 auto", padding: "24px 20px 80px" }}>
+      <main style={{ maxWidth: "100%", margin: "0 auto", padding: "24px 32px 80px" }}>
         {error && (
           <Card style={{ borderColor: "rgba(248,113,113,0.35)", background: "rgba(248,113,113,0.10)", marginBottom: 16, display: "flex", justifyContent: "space-between", alignItems: "center" }}>
             <span style={{ color: "#F87171", fontSize: 13.5, fontWeight: 600 }}>{error}</span>
@@ -819,6 +856,10 @@ function Dashboard({ data, setData, tab, setTab, saving, error, setError, sessio
           />
         )}
 
+        {tab === "caja" && isAdmin && (
+          <Caja cierresCaja={cierresCaja} addCierreCaja={addCierreCaja} deleteCierreCaja={deleteCierreCaja} />
+        )}
+
         {tab === "gastos" && isAdmin && <Gastos gastos={gastos} beneficiarios={beneficiarios} addGasto={addGasto} deleteGasto={deleteGasto} />}
 
         {tab === "usuarios" && isAdmin && (
@@ -854,6 +895,7 @@ function StatCard({ label, value, sub, accent }) {
 
 function Resumen({ totales, comprobantes }) {
   const duplicadosCount = comprobantes.filter((c) => c.duplicado).length;
+  const deudoresPendientes = totales.porDeudor.filter((d) => d.saldo > 0);
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
       <div style={{ display: "flex", gap: 14, flexWrap: "wrap" }}>
@@ -861,6 +903,7 @@ function Resumen({ totales, comprobantes }) {
         <StatCard label="COMISIONES GENERADAS" value={money(totales.totalComisiones)} sub="Lo que le corresponde a cada repartidor" accent="#F97316" />
         <StatCard label="PENDIENTE POR PAGAR" value={money(totales.pendientePagar)} sub="Saldo a favor de repartidores" accent="#FBBF24" />
         <StatCard label="GASTOS OPERATIVOS" value={money(totales.totalGastos)} sub="Combustible, mantenimiento, otros" accent="#D64545" />
+        <StatCard label="DEUDA POR COBRAR" value={money(totales.totalDeudaPendiente)} sub="Lo que te deben tus clientes" accent="#F87171" />
       </div>
 
       {duplicadosCount > 0 && (
@@ -873,6 +916,25 @@ function Resumen({ totales, comprobantes }) {
             <div style={{ fontSize: 13, color: "#FBBF24" }}>
               Total sin contabilizar por duplicados: <span className="mono">{money(totales.totalDuplicados)}</span>
             </div>
+          </div>
+        </Card>
+      )}
+
+      {deudoresPendientes.length > 0 && (
+        <Card style={{ borderColor: "rgba(248,113,113,0.35)", background: "rgba(248,113,113,0.10)" }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 10 }}>
+            <Bell size={18} color="#F87171" />
+            <div style={{ fontWeight: 700, fontSize: 14, color: "#F87171" }}>
+              {deudoresPendientes.length} cliente{deudoresPendientes.length > 1 ? "s" : ""} con deuda pendiente
+            </div>
+          </div>
+          <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+            {deudoresPendientes.map((d) => (
+              <div key={d.id} style={{ display: "flex", justifyContent: "space-between", fontSize: 13, color: "#F3EEE7" }}>
+                <span>{d.nombre}</span>
+                <span className="mono" style={{ fontWeight: 700, color: "#F87171" }}>{money(d.saldo)}</span>
+              </div>
+            ))}
           </div>
         </Card>
       )}
@@ -2492,6 +2554,88 @@ function Deudores({ porDeudor, movimientosDeuda, addDeudor, updateDeudor, delete
           )}
         </Card>
       ))}
+    </div>
+  );
+}
+
+function Caja({ cierresCaja, addCierreCaja, deleteCierreCaja }) {
+  const [monto, setMonto] = useState("");
+  const [nota, setNota] = useState("");
+  const [fecha, setFecha] = useState(new Date().toISOString().split("T")[0]);
+
+  const ultimo = cierresCaja[0];
+  const diferencia = ultimo && cierresCaja[1] ? Number(ultimo.monto) - Number(cierresCaja[1].monto) : null;
+
+  function guardar() {
+    if (!monto) return;
+    addCierreCaja(monto, nota, fecha);
+    setMonto("");
+    setNota("");
+    setFecha(new Date().toISOString().split("T")[0]);
+  }
+
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+      <div className="display" style={{ fontWeight: 700, fontSize: 18 }}>Cierre de caja</div>
+      <div style={{ fontSize: 12.5, color: "#A99C8C" }}>
+        Cuenta el efectivo que tienes en caja y regístralo aquí. Queda guardado con fecha y hora, así puedes ver cuánto tenías en cualquier cierre anterior.
+      </div>
+
+      <div style={{ display: "flex", gap: 14, flexWrap: "wrap" }}>
+        <StatCard
+          label="ÚLTIMO CIERRE REGISTRADO"
+          value={ultimo ? money(ultimo.monto) : "—"}
+          sub={ultimo ? `${ultimo.fecha}${ultimo.nota ? " · " + ultimo.nota : ""}` : "Aún no has hecho ningún cierre"}
+          accent="#F97316"
+        />
+        {diferencia !== null && (
+          <StatCard
+            label="DIFERENCIA VS. CIERRE ANTERIOR"
+            value={`${diferencia >= 0 ? "+" : ""}${money(diferencia)}`}
+            sub="Comparado con el cierre justo antes"
+            accent={diferencia >= 0 ? "#34D399" : "#D64545"}
+          />
+        )}
+      </div>
+
+      <Card>
+        <div style={{ fontWeight: 700, fontSize: 14, marginBottom: 12 }}>Registrar nuevo cierre</div>
+        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 10 }}>
+          <Field label="Efectivo contado (RD$)">
+            <input type="number" step="0.01" value={monto} onChange={(e) => setMonto(e.target.value)} style={inputStyle} placeholder="0.00" />
+          </Field>
+          <Field label="Fecha">
+            <DateField value={fecha} onChange={setFecha} />
+          </Field>
+          <Field label="Nota (opcional)">
+            <input value={nota} onChange={(e) => setNota(e.target.value)} style={inputStyle} placeholder="ej. cierre del día" />
+          </Field>
+        </div>
+        <button
+          onClick={guardar}
+          style={{ marginTop: 12, background: "#F97316", color: "#fff", border: "none", borderRadius: 9, padding: "10px 18px", fontWeight: 700, fontSize: 13.5 }}
+        >
+          Guardar cierre de caja
+        </button>
+      </Card>
+
+      <Card>
+        <div style={{ fontWeight: 700, fontSize: 14, marginBottom: 12 }}>Historial de cierres</div>
+        {cierresCaja.length === 0 && <div style={{ fontSize: 13, color: "#A99C8C" }}>Todavía no has registrado ningún cierre de caja.</div>}
+        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+          {cierresCaja.map((c) => (
+            <div key={c.id} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", background: "rgba(255,255,255,0.03)", borderRadius: 8, padding: "10px 12px" }}>
+              <div>
+                <span className="mono" style={{ fontWeight: 700, fontSize: 14 }}>{money(c.monto)}</span>
+                <span style={{ fontSize: 12.5, color: "#A99C8C" }}> · {c.fecha}{c.nota ? ` · ${c.nota}` : ""}</span>
+              </div>
+              <button onClick={() => deleteCierreCaja(c.id)} style={{ background: "none", border: "none", color: "#D64545" }}>
+                <Trash2 size={13} />
+              </button>
+            </div>
+          ))}
+        </div>
+      </Card>
     </div>
   );
 }
