@@ -1,5 +1,5 @@
 import { useState, useMemo, useEffect } from "react";
-import { AlertTriangle, Plus, Receipt, Users, User, Lock, Wallet, TrendingUp, X, ChevronRight, ChevronLeft, Trash2, Pencil, Loader2, Search, Shield, ArrowLeft, Calendar, Clock, UserCheck, Building2, Phone } from "lucide-react";
+import { AlertTriangle, Plus, Receipt, Users, User, Lock, Wallet, TrendingUp, X, ChevronRight, ChevronLeft, Trash2, Pencil, Loader2, Search, Shield, ArrowLeft, Calendar, Clock, UserCheck, Building2, Phone, History, Banknote } from "lucide-react";
 import { doc, getDoc, setDoc } from "firebase/firestore";
 import { db } from "./firebase";
 
@@ -56,15 +56,16 @@ const seedData = {
     { id: "b3", nombre: "Junior Peña" },
   ],
   comprobantes: [
-    { id: "c1", monto: 50000, referencia: "9605376202", beneficiario: "Prestamos Central", beneficiarioId: "b1", fecha: "2026-08-03T08:20", repartidorId: "r1", nota: "Pago pedido #4471", duplicado: false },
-    { id: "c2", monto: 1200, referencia: "7841122390", beneficiario: "Katiuska Reyes", beneficiarioId: "b2", fecha: "2026-08-03T11:05", repartidorId: "r3", nota: "Entrega zona colonial", duplicado: false },
-    { id: "c3", monto: 850, referencia: "5502217744", beneficiario: "Junior Peña", beneficiarioId: "b3", fecha: "2026-08-03T13:40", repartidorId: "r2", nota: "Pedido restaurante Sol", duplicado: false },
+    { id: "c1", monto: 50000, referencia: "9605376202", beneficiario: "Prestamos Central", beneficiarioId: "b1", fecha: "2026-08-03T08:20", repartidorId: "r1", nota: "Pago pedido #4471", duplicado: false, comisionManual: null },
+    { id: "c2", monto: 1200, referencia: "7841122390", beneficiario: "Katiuska Reyes", beneficiarioId: "b2", fecha: "2026-08-03T11:05", repartidorId: "r3", nota: "Entrega zona colonial", duplicado: false, comisionManual: null },
+    { id: "c3", monto: 850, referencia: "5502217744", beneficiario: "Junior Peña", beneficiarioId: "b3", fecha: "2026-08-03T13:40", repartidorId: "r2", nota: "Pedido restaurante Sol", duplicado: false, comisionManual: null },
   ],
   gastos: [
     { id: "g1", concepto: "Combustible motor r1", monto: 900, fecha: "2026-08-03", beneficiarioId: null },
     { id: "g2", concepto: "Mantenimiento moto r2", monto: 1500, fecha: "2026-08-02", beneficiarioId: null },
   ],
-  entregas: {},
+  entregas: [],
+  fondos: [],
 };
 
 function normalizeData(parsed) {
@@ -82,9 +83,25 @@ function normalizeData(parsed) {
   }
 
   const migratedComprobantes = comprobantes.map((c) => {
-    if (c.beneficiarioId) return c;
-    return { ...c, beneficiarioId: findOrCreateBeneficiario(c.beneficiario) };
+    const withBeneficiario = c.beneficiarioId ? c : { ...c, beneficiarioId: findOrCreateBeneficiario(c.beneficiario) };
+    return { comisionManual: null, ...withBeneficiario };
   });
+
+  // Migrar entregas del formato viejo (objeto {repartidorId: total}) al nuevo (lista con fecha y nota)
+  let entregas = [];
+  if (Array.isArray(parsed.entregas)) {
+    entregas = parsed.entregas;
+  } else if (parsed.entregas && typeof parsed.entregas === "object") {
+    entregas = Object.entries(parsed.entregas)
+      .filter(([, monto]) => Number(monto) > 0)
+      .map(([repartidorId, monto]) => ({
+        id: "e" + repartidorId + "-migrado",
+        repartidorId,
+        monto: Number(monto),
+        fecha: new Date().toISOString().split("T")[0],
+        nota: "Saldo migrado de versión anterior",
+      }));
+  }
 
   return {
     empresa: parsed.empresa && typeof parsed.empresa === "object" ? { nombre: parsed.empresa.nombre || "", telefono: parsed.empresa.telefono || "" } : { nombre: "", telefono: "" },
@@ -93,7 +110,8 @@ function normalizeData(parsed) {
     beneficiarios,
     comprobantes: migratedComprobantes,
     gastos: Array.isArray(parsed.gastos) ? parsed.gastos : [],
-    entregas: parsed.entregas && typeof parsed.entregas === "object" ? parsed.entregas : {},
+    entregas,
+    fondos: Array.isArray(parsed.fondos) ? parsed.fondos : [],
   };
 }
 
@@ -102,9 +120,7 @@ function isDuplicate(nuevo, lista, excludeId) {
   return lista.some(
     (c) =>
       c.id !== excludeId &&
-      c.referencia.trim() === nuevo.referencia.trim() &&
-      Number(c.monto) === Number(nuevo.monto) &&
-      c.fecha === nuevo.fecha
+      c.referencia.trim().toLowerCase() === nuevo.referencia.trim().toLowerCase()
   );
 }
 
@@ -112,6 +128,7 @@ const TABS = [
   { id: "resumen", label: "Resumen", icon: TrendingUp },
   { id: "comprobantes", label: "Comprobantes", icon: Receipt },
   { id: "repartidores", label: "Repartidores", icon: Users },
+  { id: "pagos", label: "Historial de pagos", icon: History },
   { id: "beneficiarios", label: "Beneficiarios", icon: UserCheck },
   { id: "gastos", label: "Gastos", icon: Wallet },
   { id: "usuarios", label: "Usuarios", icon: Shield },
@@ -424,7 +441,7 @@ const errStyle = {
 };
 
 function Dashboard({ data, setData, tab, setTab, saving, error, setError, session, onLogout }) {
-  const { repartidores, comprobantes, gastos, entregas, beneficiarios } = data;
+  const { repartidores, comprobantes, gastos, entregas, beneficiarios, fondos } = data;
   const [showForm, setShowForm] = useState(false);
   const [dupWarning, setDupWarning] = useState(null);
   const [editingComprobanteId, setEditingComprobanteId] = useState(null);
@@ -432,17 +449,26 @@ function Dashboard({ data, setData, tab, setTab, saving, error, setError, sessio
   const miUsuario = data.usuarios.find((u) => u.id === session.usuarioId);
   const miRepartidor = !isAdmin ? repartidores.find((r) => r.id === session.repartidorId) : null;
 
-  const emptyForm = { monto: "", referencia: "", beneficiario: "", beneficiarioId: "", banco: "", fecha: "", repartidorId: repartidores[0]?.id || "", nota: "" };
+  const emptyForm = { monto: "", referencia: "", beneficiario: "", beneficiarioId: "", banco: "", fecha: "", repartidorId: repartidores[0]?.id || "", nota: "", comisionManual: "" };
   const [form, setForm] = useState(emptyForm);
 
   const totales = useMemo(() => {
     const porRepartidor = repartidores.map((r) => {
       const cobros = comprobantes.filter((c) => c.repartidorId === r.id && !c.duplicado);
       const totalCobrado = cobros.reduce((s, c) => s + Number(c.monto), 0);
-      const comision = totalCobrado * (r.comisionPct / 100);
-      const entregado = entregas[r.id] || 0;
+      const comision = cobros.reduce((s, c) => {
+        const monto = Number(c.monto);
+        const propia = c.comisionManual !== null && c.comisionManual !== undefined && c.comisionManual !== "" ? Number(c.comisionManual) : monto * (r.comisionPct / 100);
+        return s + propia;
+      }, 0);
+      const misEntregas = entregas.filter((e) => e.repartidorId === r.id);
+      const entregado = misEntregas.reduce((s, e) => s + Number(e.monto), 0);
       const saldo = comision - entregado;
-      return { ...r, totalCobrado, comision, entregado, saldo, cantidadPedidos: cobros.length };
+      const misFondos = fondos.filter((f) => f.repartidorId === r.id);
+      const fondoEntregado = misFondos.filter((f) => f.tipo === "entregado").reduce((s, f) => s + Number(f.monto), 0);
+      const fondoRendido = misFondos.filter((f) => f.tipo === "rendido").reduce((s, f) => s + Number(f.monto), 0);
+      const fondoPendiente = fondoEntregado - fondoRendido;
+      return { ...r, totalCobrado, comision, entregado, saldo, cantidadPedidos: cobros.length, fondoEntregado, fondoRendido, fondoPendiente };
     });
     const porBeneficiario = beneficiarios.map((b) => {
       const ingresos = comprobantes.filter((c) => c.beneficiarioId === b.id && !c.duplicado).reduce((s, c) => s + Number(c.monto), 0);
@@ -455,8 +481,9 @@ function Dashboard({ data, setData, tab, setTab, saving, error, setError, sessio
     const totalGastos = gastos.reduce((s, g) => s + Number(g.monto), 0);
     const totalDuplicados = comprobantes.filter((c) => c.duplicado).reduce((s, c) => s + Number(c.monto), 0);
     const pendientePagar = porRepartidor.reduce((s, r) => s + Math.max(r.saldo, 0), 0);
-    return { porRepartidor, porBeneficiario, totalCobradoGeneral, totalComisiones, totalGastos, totalDuplicados, pendientePagar };
-  }, [repartidores, beneficiarios, comprobantes, entregas, gastos]);
+    const totalFondosPendientes = porRepartidor.reduce((s, r) => s + Math.max(r.fondoPendiente, 0), 0);
+    return { porRepartidor, porBeneficiario, totalCobradoGeneral, totalComisiones, totalGastos, totalDuplicados, pendientePagar, totalFondosPendientes };
+  }, [repartidores, beneficiarios, comprobantes, entregas, gastos, fondos]);
 
   function updateData(patch) {
     setData((prev) => ({ ...prev, ...patch }));
@@ -465,12 +492,13 @@ function Dashboard({ data, setData, tab, setTab, saving, error, setError, sessio
   function handleSubmitComprobante(e) {
     e.preventDefault();
     if (!form.monto || !form.referencia || !form.fecha) return;
+    const comisionManual = form.comisionManual === "" || form.comisionManual === null || form.comisionManual === undefined ? null : Number(form.comisionManual);
 
     if (editingComprobanteId) {
       const dup = isDuplicate(form, comprobantes, editingComprobanteId);
       updateData({
         comprobantes: comprobantes.map((c) =>
-          c.id === editingComprobanteId ? { ...c, ...form, monto: Number(form.monto), duplicado: dup } : c
+          c.id === editingComprobanteId ? { ...c, ...form, monto: Number(form.monto), comisionManual, duplicado: dup } : c
         ),
       });
       if (dup) setDupWarning({ ...form, monto: Number(form.monto) });
@@ -478,7 +506,7 @@ function Dashboard({ data, setData, tab, setTab, saving, error, setError, sessio
       setShowForm(false);
     } else {
       const dup = isDuplicate(form, comprobantes);
-      const nuevo = { ...form, id: "c" + Date.now(), monto: Number(form.monto), duplicado: dup };
+      const nuevo = { ...form, id: "c" + Date.now(), monto: Number(form.monto), comisionManual, duplicado: dup };
       updateData({ comprobantes: [nuevo, ...comprobantes] });
       if (dup) setDupWarning(nuevo);
       else setShowForm(false);
@@ -487,7 +515,7 @@ function Dashboard({ data, setData, tab, setTab, saving, error, setError, sessio
   }
 
   function startEditComprobante(c) {
-    setForm({ monto: c.monto, referencia: c.referencia, beneficiario: c.beneficiario, beneficiarioId: c.beneficiarioId || "", banco: c.banco || "", fecha: c.fecha, repartidorId: c.repartidorId, nota: c.nota });
+    setForm({ monto: c.monto, referencia: c.referencia, beneficiario: c.beneficiario, beneficiarioId: c.beneficiarioId || "", banco: c.banco || "", fecha: c.fecha, repartidorId: c.repartidorId, nota: c.nota, comisionManual: c.comisionManual !== null && c.comisionManual !== undefined ? c.comisionManual : "" });
     setEditingComprobanteId(c.id);
     setShowForm(true);
   }
@@ -500,8 +528,22 @@ function Dashboard({ data, setData, tab, setTab, saving, error, setError, sessio
     updateData({ comprobantes: comprobantes.map((c) => (c.id === id ? { ...c, duplicado: !c.duplicado } : c)) });
   }
 
-  function registrarEntrega(repartidorId, monto) {
-    updateData({ entregas: { ...entregas, [repartidorId]: (entregas[repartidorId] || 0) + Number(monto) } });
+  function registrarEntrega(repartidorId, monto, nota, fecha) {
+    const nueva = { id: "e" + Date.now(), repartidorId, monto: Number(monto), fecha: fecha || new Date().toISOString().split("T")[0], nota: nota || "" };
+    updateData({ entregas: [nueva, ...entregas] });
+  }
+
+  function deleteEntrega(id) {
+    updateData({ entregas: entregas.filter((e) => e.id !== id) });
+  }
+
+  function addFondo(repartidorId, monto, concepto, tipo, fecha) {
+    const nuevo = { id: "f" + Date.now(), repartidorId, monto: Number(monto), concepto: concepto || "", tipo, fecha: fecha || new Date().toISOString().split("T")[0] };
+    updateData({ fondos: [nuevo, ...fondos] });
+  }
+
+  function deleteFondo(id) {
+    updateData({ fondos: fondos.filter((f) => f.id !== id) });
   }
 
   function addRepartidor(nombre, comisionPct) {
@@ -705,7 +747,14 @@ function Dashboard({ data, setData, tab, setTab, saving, error, setError, sessio
             addRepartidor={addRepartidor}
             updateRepartidor={updateRepartidor}
             deleteRepartidor={deleteRepartidor}
+            addFondo={addFondo}
+            fondos={fondos}
+            deleteFondo={deleteFondo}
           />
+        )}
+
+        {tab === "pagos" && isAdmin && (
+          <HistorialPagos entregas={entregas} comprobantes={comprobantes} repartidores={repartidores} deleteEntrega={deleteEntrega} />
         )}
 
         {tab === "beneficiarios" && isAdmin && (
@@ -907,7 +956,7 @@ function Comprobantes({ comprobantes, repartidores, beneficiarios, addBeneficiar
           <div style={{ flex: 1 }}>
             <div style={{ fontWeight: 700, fontSize: 14, color: "#F87171" }}>Posible pago duplicado</div>
             <div style={{ fontSize: 13, color: "#F87171", marginTop: 2 }}>
-              Ya existe un comprobante con la misma referencia, monto y fecha/hora. Se guardó marcado como duplicado para que no afecte los totales; revísalo en la lista de abajo.
+              Ya existe un comprobante registrado con este mismo número de referencia. Se guardó marcado como duplicado para que no afecte los totales; revísalo en la lista de abajo antes de repartir el pago.
             </div>
           </div>
           <button onClick={() => setDupWarning(null)} style={{ background: "none", border: "none", color: "#F87171" }}>
@@ -1013,6 +1062,19 @@ function Comprobantes({ comprobantes, repartidores, beneficiarios, addBeneficiar
             <Field label="Nota / pedido">
               <input value={form.nota} onChange={(e) => setForm({ ...form, nota: e.target.value })} style={inputStyle} />
             </Field>
+            <Field label="Comisión de este pedido (RD$, opcional)">
+              <input
+                type="number"
+                step="0.01"
+                placeholder={`Por defecto: ${repartidores.find((r) => r.id === form.repartidorId)?.comisionPct || 0}% del monto`}
+                value={form.comisionManual}
+                onChange={(e) => setForm({ ...form, comisionManual: e.target.value })}
+                style={inputStyle}
+              />
+            </Field>
+            <div style={{ gridColumn: "1 / -1", fontSize: 11.5, color: "#A99C8C" }}>
+              Si dejas este campo vacío, se usa el % de comisión que tiene configurado el repartidor. Si este pedido paga distinto, escribe aquí el monto exacto en pesos.
+            </div>
             <div style={{ gridColumn: "1 / -1" }}>
               <button type="submit" style={{ background: "#F97316", color: "#fff", border: "none", borderRadius: 9, padding: "10px 16px", fontWeight: 600, fontSize: 13.5 }}>
                 {editingComprobanteId ? "Guardar cambios" : "Guardar comprobante"}
@@ -1050,6 +1112,9 @@ function Comprobantes({ comprobantes, repartidores, beneficiarios, addBeneficiar
                 <span className="mono" style={{ fontWeight: 600, fontSize: 15 }}>{money(c.monto)}</span>
                 {c.duplicado && (
                   <span style={{ fontSize: 11, fontWeight: 700, color: "#F87171", background: "rgba(248,113,113,0.14)", padding: "2px 7px", borderRadius: 20 }}>DUPLICADO</span>
+                )}
+                {c.comisionManual !== null && c.comisionManual !== undefined && c.comisionManual !== "" && (
+                  <span style={{ fontSize: 11, fontWeight: 700, color: "#34D399", background: "rgba(52,211,153,0.14)", padding: "2px 7px", borderRadius: 20 }}>Comisión: {money(Number(c.comisionManual))}</span>
                 )}
               </div>
               <div style={{ fontSize: 12.5, color: "#A99C8C" }}>
@@ -1107,12 +1172,15 @@ const iconBtnStyle = {
   color: "#C9BFB2",
 };
 
-function Repartidores({ porRepartidor, registrarEntrega, addRepartidor, updateRepartidor, deleteRepartidor }) {
+function Repartidores({ porRepartidor, registrarEntrega, addRepartidor, updateRepartidor, deleteRepartidor, addFondo, fondos, deleteFondo }) {
   const [montos, setMontos] = useState({});
+  const [notas, setNotas] = useState({});
   const [showAdd, setShowAdd] = useState(false);
   const [nuevo, setNuevo] = useState({ nombre: "", comisionPct: "15" });
   const [editingId, setEditingId] = useState(null);
   const [editComision, setEditComision] = useState("");
+  const [fondosAbiertos, setFondosAbiertos] = useState(null);
+  const [fondoForm, setFondoForm] = useState({ monto: "", concepto: "" });
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
@@ -1142,14 +1210,16 @@ function Repartidores({ porRepartidor, registrarEntrega, addRepartidor, updateRe
             <Field label="Nombre del repartidor">
               <input required value={nuevo.nombre} onChange={(e) => setNuevo({ ...nuevo, nombre: e.target.value })} style={inputStyle} />
             </Field>
-            <Field label="Comisión %">
+            <Field label="Comisión % por defecto">
               <input type="number" step="0.1" required value={nuevo.comisionPct} onChange={(e) => setNuevo({ ...nuevo, comisionPct: e.target.value })} style={inputStyle} />
             </Field>
             <button type="submit" style={{ background: "#F97316", color: "#fff", border: "none", borderRadius: 8, padding: "9px 14px", fontWeight: 600, fontSize: 13, height: 38 }}>
               Agregar
             </button>
           </form>
-          <div style={{ fontSize: 12, color: "#A99C8C", marginTop: 8 }}>Para darle acceso al sistema a este repartidor, créale una cuenta en la pestaña "Usuarios".</div>
+          <div style={{ fontSize: 12, color: "#A99C8C", marginTop: 8 }}>
+            Este % se usa como comisión por defecto. Si un pedido paga distinto, puedes escribir el monto exacto al registrar ese comprobante. Para darle acceso al sistema a este repartidor, créale una cuenta en la pestaña "Usuarios".
+          </div>
         </Card>
       )}
 
@@ -1157,7 +1227,9 @@ function Repartidores({ porRepartidor, registrarEntrega, addRepartidor, updateRe
         <Card style={{ textAlign: "center", color: "#A99C8C", fontSize: 13.5 }}>Aún no hay repartidores registrados.</Card>
       )}
 
-      {porRepartidor.map((r) => (
+      {porRepartidor.map((r) => {
+        const misFondos = fondos.filter((f) => f.repartidorId === r.id);
+        return (
         <Card key={r.id}>
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", flexWrap: "wrap", gap: 12 }}>
             <div>
@@ -1184,14 +1256,14 @@ function Repartidores({ porRepartidor, registrarEntrega, addRepartidor, updateRe
                 </div>
               ) : (
                 <div style={{ fontSize: 12.5, color: "#A99C8C", display: "flex", alignItems: "center", gap: 6 }}>
-                  Comisión {r.comisionPct}% · {r.cantidadPedidos} pedidos registrados
+                  Comisión por defecto {r.comisionPct}% · {r.cantidadPedidos} pedidos registrados
                   <button
                     onClick={() => {
                       setEditingId(r.id);
                       setEditComision(String(r.comisionPct));
                     }}
                     style={{ ...iconBtnStyle, padding: "3px 5px" }}
-                    title="Editar comisión"
+                    title="Editar comisión por defecto"
                   >
                     <Pencil size={12} />
                   </button>
@@ -1224,27 +1296,116 @@ function Repartidores({ porRepartidor, registrarEntrega, addRepartidor, updateRe
             <MiniStat label="Ya entregado" value={money(r.entregado)} />
           </div>
 
-          <div style={{ display: "flex", gap: 8, marginTop: 14 }}>
+          <div style={{ display: "flex", gap: 8, marginTop: 14, flexWrap: "wrap" }}>
             <input
               type="number"
               placeholder="Monto a entregar"
               value={montos[r.id] || ""}
               onChange={(e) => setMontos({ ...montos, [r.id]: e.target.value })}
-              style={{ ...inputStyle, flex: 1 }}
+              style={{ ...inputStyle, flex: "1 1 120px" }}
+            />
+            <input
+              type="text"
+              placeholder="Nota (opcional)"
+              value={notas[r.id] || ""}
+              onChange={(e) => setNotas({ ...notas, [r.id]: e.target.value })}
+              style={{ ...inputStyle, flex: "1 1 140px" }}
             />
             <button
               onClick={() => {
                 if (!montos[r.id]) return;
-                registrarEntrega(r.id, montos[r.id]);
+                registrarEntrega(r.id, montos[r.id], notas[r.id] || "");
                 setMontos({ ...montos, [r.id]: "" });
+                setNotas({ ...notas, [r.id]: "" });
               }}
               style={{ background: "#1C140E", color: "#fff", border: "none", borderRadius: 8, padding: "9px 14px", fontWeight: 600, fontSize: 13, display: "flex", alignItems: "center", gap: 5 }}
             >
               Registrar pago <ChevronRight size={14} />
             </button>
           </div>
+
+          <div style={{ marginTop: 16, borderTop: "1px solid rgba(255,255,255,0.08)", paddingTop: 14 }}>
+            <button
+              onClick={() => setFondosAbiertos(fondosAbiertos === r.id ? null : r.id)}
+              style={{ display: "flex", alignItems: "center", justifyContent: "space-between", width: "100%", background: "none", border: "none", padding: 0, cursor: "pointer" }}
+            >
+              <span style={{ fontSize: 13, fontWeight: 700, color: "#F3EEE7", display: "flex", alignItems: "center", gap: 6 }}>
+                <Banknote size={14} color="#F97316" /> Fondo de la empresa en su poder
+              </span>
+              <span
+                className="mono"
+                style={{
+                  fontSize: 13,
+                  fontWeight: 700,
+                  color: r.fondoPendiente > 0 ? "#FBBF24" : "#A99C8C",
+                }}
+              >
+                {money(r.fondoPendiente)}
+              </span>
+            </button>
+
+            {fondosAbiertos === r.id && (
+              <div style={{ marginTop: 12 }}>
+                <div style={{ fontSize: 11.5, color: "#A99C8C", marginBottom: 10 }}>
+                  Dinero de la empresa que le has entregado para comprar algo a un cliente. Al rendir cuentas o devolver el sobrante, regístralo aquí para saber cuánto queda pendiente.
+                </div>
+                <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 10 }}>
+                  <input
+                    type="number"
+                    placeholder="Monto"
+                    value={fondoForm.monto}
+                    onChange={(e) => setFondoForm({ ...fondoForm, monto: e.target.value })}
+                    style={{ ...inputStyle, flex: "1 1 100px" }}
+                  />
+                  <input
+                    type="text"
+                    placeholder="Concepto (ej. compra de X)"
+                    value={fondoForm.concepto}
+                    onChange={(e) => setFondoForm({ ...fondoForm, concepto: e.target.value })}
+                    style={{ ...inputStyle, flex: "1 1 160px" }}
+                  />
+                  <button
+                    onClick={() => {
+                      if (!fondoForm.monto) return;
+                      addFondo(r.id, fondoForm.monto, fondoForm.concepto, "entregado");
+                      setFondoForm({ monto: "", concepto: "" });
+                    }}
+                    style={{ background: "#F97316", color: "#fff", border: "none", borderRadius: 8, padding: "9px 12px", fontWeight: 600, fontSize: 12.5 }}
+                  >
+                    Entregar fondo
+                  </button>
+                  <button
+                    onClick={() => {
+                      if (!fondoForm.monto) return;
+                      addFondo(r.id, fondoForm.monto, fondoForm.concepto, "rendido");
+                      setFondoForm({ monto: "", concepto: "" });
+                    }}
+                    style={{ background: "none", border: "1px solid #34D399", color: "#34D399", borderRadius: 8, padding: "9px 12px", fontWeight: 600, fontSize: 12.5 }}
+                  >
+                    Rendir / devolver
+                  </button>
+                </div>
+                <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                  {misFondos.length === 0 && <div style={{ fontSize: 12, color: "#A99C8C" }}>Sin movimientos de fondo registrados.</div>}
+                  {misFondos.map((f) => (
+                    <div key={f.id} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 12.5, background: "rgba(255,255,255,0.03)", borderRadius: 6, padding: "6px 10px" }}>
+                      <span>
+                        <span style={{ fontWeight: 700, color: f.tipo === "entregado" ? "#FBBF24" : "#34D399" }}>
+                          {f.tipo === "entregado" ? "Entregado" : "Rendido"}: {money(f.monto)}
+                        </span>
+                        {f.concepto ? ` · ${f.concepto}` : ""} · {f.fecha}
+                      </span>
+                      <button onClick={() => deleteFondo(f.id)} style={{ background: "none", border: "none", color: "#D64545" }}>
+                        <Trash2 size={12} />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
         </Card>
-      ))}
+      );})}
     </div>
   );
 }
@@ -1911,6 +2072,85 @@ function Beneficiarios({ porBeneficiario, addBeneficiario, updateBeneficiario, d
           </div>
         </Card>
       ))}
+    </div>
+  );
+}
+
+function HistorialPagos({ entregas, comprobantes, repartidores, deleteEntrega }) {
+  const [query, setQuery] = useState("");
+  const nombreRepartidor = (id) => repartidores.find((r) => r.id === id)?.nombre || "—";
+
+  const filtrados = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return entregas;
+    return entregas.filter((e) => {
+      const rep = nombreRepartidor(e.repartidorId).toLowerCase();
+      return rep.includes(q) || (e.nota || "").toLowerCase().includes(q);
+    });
+  }, [query, entregas, repartidores]);
+
+  const porMes = useMemo(() => {
+    const grupos = {};
+    filtrados.forEach((e) => {
+      const mes = e.fecha ? e.fecha.slice(0, 7) : "Sin fecha";
+      if (!grupos[mes]) grupos[mes] = [];
+      grupos[mes].push(e);
+    });
+    return Object.entries(grupos).sort((a, b) => (a[0] < b[0] ? 1 : -1));
+  }, [filtrados]);
+
+  function formatMes(mesStr) {
+    if (mesStr === "Sin fecha") return mesStr;
+    const [y, m] = mesStr.split("-").map(Number);
+    return `${MESES[m - 1]} ${y}`;
+  }
+
+  const totalGeneral = filtrados.reduce((s, e) => s + Number(e.monto), 0);
+
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 10 }}>
+        <div className="display" style={{ fontWeight: 700, fontSize: 18 }}>Historial de pagos a repartidores</div>
+        <div className="mono" style={{ fontWeight: 700, color: "#F97316" }}>{money(totalGeneral)} total</div>
+      </div>
+
+      <div style={{ position: "relative" }}>
+        <Search size={16} color="#A99C8C" style={{ position: "absolute", left: 12, top: "50%", transform: "translateY(-50%)", pointerEvents: "none" }} />
+        <input
+          value={query}
+          onChange={(e) => setQuery(e.target.value)}
+          placeholder="Buscar por nombre del repartidor o nota del pago…"
+          style={{ ...inputStyle, width: "100%", padding: "11px 12px 11px 36px", fontSize: 14 }}
+        />
+      </div>
+
+      {entregas.length === 0 && <Card style={{ textAlign: "center", color: "#A99C8C", fontSize: 13.5 }}>Todavía no has registrado pagos a repartidores.</Card>}
+      {entregas.length > 0 && filtrados.length === 0 && <Card style={{ textAlign: "center", color: "#A99C8C", fontSize: 13.5 }}>No se encontró ningún pago con "{query}".</Card>}
+
+      {porMes.map(([mes, lista]) => {
+        const subtotal = lista.reduce((s, e) => s + Number(e.monto), 0);
+        return (
+          <Card key={mes}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
+              <div style={{ fontWeight: 700, fontSize: 14, textTransform: "capitalize" }}>{formatMes(mes)}</div>
+              <div className="mono" style={{ fontSize: 13, fontWeight: 700, color: "#A99C8C" }}>{money(subtotal)}</div>
+            </div>
+            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+              {lista.map((e) => (
+                <div key={e.id} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", background: "rgba(255,255,255,0.03)", borderRadius: 8, padding: "8px 12px" }}>
+                  <div>
+                    <span className="mono" style={{ fontWeight: 600, fontSize: 13.5 }}>{money(e.monto)}</span>
+                    <span style={{ fontSize: 12.5, color: "#A99C8C" }}> · {nombreRepartidor(e.repartidorId)} · {e.fecha}{e.nota ? ` · ${e.nota}` : ""}</span>
+                  </div>
+                  <button onClick={() => deleteEntrega(e.id)} style={{ background: "none", border: "none", color: "#D64545" }}>
+                    <Trash2 size={13} />
+                  </button>
+                </div>
+              ))}
+            </div>
+          </Card>
+        );
+      })}
     </div>
   );
 }
