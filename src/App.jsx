@@ -1,5 +1,5 @@
 import { useState, useMemo, useEffect } from "react";
-import { AlertTriangle, Plus, Receipt, Users, User, Lock, Wallet, TrendingUp, X, ChevronRight, ChevronLeft, Trash2, Pencil, Loader2, Search, Shield, ArrowLeft, Calendar, Clock, UserCheck, Building2, Phone, History, Banknote, CreditCard, PiggyBank, Bell, Activity } from "lucide-react";
+import { AlertTriangle, Plus, Receipt, Users, User, Lock, Wallet, TrendingUp, X, ChevronRight, ChevronLeft, Trash2, Pencil, Loader2, Search, Shield, ArrowLeft, Calendar, Clock, UserCheck, Building2, Phone, History, Banknote, CreditCard, PiggyBank, Bell, Activity, Landmark } from "lucide-react";
 import { doc, getDoc, setDoc } from "firebase/firestore";
 import { db } from "./firebase";
 
@@ -137,6 +137,7 @@ const TABS = [
   { id: "comprobantes", label: "Comprobantes", icon: Receipt },
   { id: "repartidores", label: "Repartidores", icon: Users },
   { id: "pagos", label: "Historial de pagos", icon: History },
+  { id: "bancos", label: "Por banco", icon: Landmark },
   { id: "beneficiarios", label: "Beneficiarios", icon: UserCheck },
   { id: "deudores", label: "Clientes con deuda", icon: CreditCard },
   { id: "caja", label: "Caja", icon: PiggyBank },
@@ -494,6 +495,15 @@ function Dashboard({ data, setData, tab, setTab, saving, error, setError, sessio
       const saldo = totalCargos - totalPagos;
       return { ...d, totalCargos, totalPagos, saldo, cantidadMovimientos: misMovimientos.length };
     });
+    const nombresBanco = [...new Set(comprobantes.map((c) => (c.banco && c.banco.trim() ? c.banco.trim() : "Sin banco especificado")))];
+    const porBanco = nombresBanco
+      .map((nombre) => {
+        const propios = comprobantes.filter((c) => (c.banco && c.banco.trim() ? c.banco.trim() : "Sin banco especificado") === nombre);
+        const validos = propios.filter((c) => !c.duplicado);
+        const ingresos = validos.reduce((s, c) => s + Number(c.monto), 0);
+        return { nombre, ingresos, cantidad: validos.length, comprobantes: propios };
+      })
+      .sort((a, b) => b.ingresos - a.ingresos);
     const totalCobradoGeneral = porRepartidor.reduce((s, r) => s + r.totalCobrado, 0);
     const totalComisiones = porRepartidor.reduce((s, r) => s + r.comision, 0);
     const totalGastos = gastos.reduce((s, g) => s + Number(g.monto), 0);
@@ -501,7 +511,7 @@ function Dashboard({ data, setData, tab, setTab, saving, error, setError, sessio
     const pendientePagar = porRepartidor.reduce((s, r) => s + Math.max(r.saldo, 0), 0);
     const totalFondosPendientes = porRepartidor.reduce((s, r) => s + Math.max(r.fondoPendiente, 0), 0);
     const totalDeudaPendiente = porDeudor.reduce((s, d) => s + Math.max(d.saldo, 0), 0);
-    return { porRepartidor, porBeneficiario, porDeudor, totalCobradoGeneral, totalComisiones, totalGastos, totalDuplicados, pendientePagar, totalFondosPendientes, totalDeudaPendiente };
+    return { porRepartidor, porBeneficiario, porDeudor, porBanco, totalCobradoGeneral, totalComisiones, totalGastos, totalDuplicados, pendientePagar, totalFondosPendientes, totalDeudaPendiente };
   }, [repartidores, beneficiarios, deudores, movimientosDeuda, comprobantes, entregas, gastos, fondos]);
 
   function updateData(patch) {
@@ -902,6 +912,8 @@ function Dashboard({ data, setData, tab, setTab, saving, error, setError, sessio
         {tab === "pagos" && isAdmin && (
           <HistorialPagos entregas={entregas} comprobantes={comprobantes} repartidores={repartidores} deleteEntrega={deleteEntrega} />
         )}
+
+        {tab === "bancos" && isAdmin && <PorBanco porBanco={totales.porBanco} repartidores={repartidores} />}
 
         {tab === "beneficiarios" && isAdmin && (
           <Beneficiarios
@@ -2838,6 +2850,77 @@ function Actividad({ logs }) {
           </div>
         ))}
       </div>
+    </div>
+  );
+}
+
+function PorBanco({ porBanco, repartidores }) {
+  const [abierto, setAbierto] = useState(null);
+  const [query, setQuery] = useState("");
+  const nombreRepartidor = (id) => repartidores.find((r) => r.id === id)?.nombre || "—";
+
+  const totalGeneral = porBanco.reduce((s, b) => s + b.ingresos, 0);
+
+  const filtrados = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return porBanco;
+    return porBanco.filter((b) => b.nombre.toLowerCase().includes(q));
+  }, [query, porBanco]);
+
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 10 }}>
+        <div className="display" style={{ fontWeight: 700, fontSize: 18 }}>Ingresos por banco</div>
+        <div className="mono" style={{ fontWeight: 700, color: "#F97316" }}>{money(totalGeneral)} total</div>
+      </div>
+
+      <div style={{ fontSize: 12.5, color: "#A99C8C" }}>
+        Cuánto ha entrado en comprobantes válidos según el banco o plataforma de donde vino cada pago.
+      </div>
+
+      <div style={{ position: "relative" }}>
+        <Search size={16} color="#A99C8C" style={{ position: "absolute", left: 12, top: "50%", transform: "translateY(-50%)", pointerEvents: "none" }} />
+        <input
+          value={query}
+          onChange={(e) => setQuery(e.target.value)}
+          placeholder="Buscar banco…"
+          style={{ ...inputStyle, width: "100%", padding: "11px 12px 11px 36px", fontSize: 14 }}
+        />
+      </div>
+
+      {porBanco.length === 0 && <Card style={{ textAlign: "center", color: "#A99C8C", fontSize: 13.5 }}>Todavía no hay comprobantes registrados.</Card>}
+      {porBanco.length > 0 && filtrados.length === 0 && <Card style={{ textAlign: "center", color: "#A99C8C", fontSize: 13.5 }}>No se encontró ningún banco con "{query}".</Card>}
+
+      {filtrados.map((b) => (
+        <Card key={b.nombre}>
+          <button
+            onClick={() => setAbierto(abierto === b.nombre ? null : b.nombre)}
+            style={{ display: "flex", justifyContent: "space-between", alignItems: "center", width: "100%", background: "none", border: "none", padding: 0, cursor: "pointer" }}
+          >
+            <div style={{ textAlign: "left" }}>
+              <div style={{ fontWeight: 700, fontSize: 15 }}>{b.nombre}</div>
+              <div style={{ fontSize: 12, color: "#A99C8C" }}>{b.cantidad} comprobante{b.cantidad !== 1 ? "s" : ""}</div>
+            </div>
+            <div className="mono" style={{ fontWeight: 700, fontSize: 15, color: "#F97316" }}>{money(b.ingresos)}</div>
+          </button>
+
+          {abierto === b.nombre && (
+            <div style={{ marginTop: 12, borderTop: "1px solid rgba(255,255,255,0.08)", paddingTop: 12, display: "flex", flexDirection: "column", gap: 8 }}>
+              {b.comprobantes.map((c) => (
+                <div key={c.id} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", background: "rgba(255,255,255,0.03)", borderRadius: 8, padding: "8px 12px" }}>
+                  <div>
+                    <span className="mono" style={{ fontWeight: 600, fontSize: 13.5 }}>{money(c.monto)}</span>
+                    {c.duplicado && (
+                      <span style={{ fontSize: 10.5, fontWeight: 700, color: "#F87171", background: "rgba(248,113,113,0.14)", padding: "2px 6px", borderRadius: 20, marginLeft: 6 }}>DUPLICADO</span>
+                    )}
+                    <span style={{ fontSize: 12, color: "#A99C8C" }}> · Ref. {c.referencia} · {nombreRepartidor(c.repartidorId)} · {c.fecha.replace("T", " ")}</span>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </Card>
+      ))}
     </div>
   );
 }
