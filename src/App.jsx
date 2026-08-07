@@ -134,6 +134,14 @@ function isDuplicate(nuevo, lista, excludeId) {
   );
 }
 
+// Convierte un PIN en un hash (huella digital) irreversible antes de guardarlo.
+// Así, aunque alguien vea directamente la base de datos, nunca ve el PIN real.
+async function hashPin(pin) {
+  const datos = new TextEncoder().encode(pin + "::mde-salt::");
+  const buffer = await crypto.subtle.digest("SHA-256", datos);
+  return Array.from(new Uint8Array(buffer)).map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
 const TABS = [
   { id: "resumen", label: "Resumen", icon: TrendingUp },
   { id: "comprobantes", label: "Comprobantes", icon: Receipt },
@@ -229,13 +237,14 @@ function AuthScreen({ data, setData, onLogin }) {
 
   const necesitaSetup = data.usuarios.length === 0;
 
-  function crearPrimerAdmin(e) {
+  async function crearPrimerAdmin(e) {
     e.preventDefault();
     try {
       if (!suNombre || !suUsuario) return setErr("Completa tu nombre y usuario.");
       if (suPin.length < 4) return setErr("El PIN debe tener al menos 4 dígitos.");
       if (suPin !== suPinConfirm) return setErr("Los PIN no coinciden.");
-      const nuevoAdmin = { id: "u" + Date.now(), nombre: suNombre, usuario: suUsuario.toLowerCase().trim(), pin: suPin, rol: "Administrador", repartidorId: null };
+      const pinHash = await hashPin(suPin);
+      const nuevoAdmin = { id: "u" + Date.now(), nombre: suNombre, usuario: suUsuario.toLowerCase().trim(), pin: pinHash, rol: "Administrador", repartidorId: null };
       setData((prev) => ({ ...prev, usuarios: [nuevoAdmin], empresa: { nombre: empresaNombre.trim(), telefono: empresaTelefono.trim() } }));
       onLogin({ rol: "Administrador", usuarioId: nuevoAdmin.id, repartidorId: null });
     } catch (ex) {
@@ -243,13 +252,24 @@ function AuthScreen({ data, setData, onLogin }) {
     }
   }
 
-  function entrar(e) {
+  async function entrar(e) {
     e.preventDefault();
     try {
       const u = data.usuarios.find((x) => x.usuario.toLowerCase() === usuario.toLowerCase().trim());
       if (!u) return setErr("Usuario no encontrado.");
-      if (u.pin !== pin) return setErr("PIN incorrecto.");
-      onLogin({ rol: u.rol, usuarioId: u.id, repartidorId: u.repartidorId || null });
+      const pinHash = await hashPin(pin);
+      if (u.pin === pinHash) {
+        onLogin({ rol: u.rol, usuarioId: u.id, repartidorId: u.repartidorId || null });
+        return;
+      }
+      // Compatibilidad con cuentas creadas antes de encriptar los PIN:
+      // si coincide con el PIN guardado en texto plano, se actualiza solo al formato seguro.
+      if (u.pin === pin) {
+        setData((prev) => ({ ...prev, usuarios: prev.usuarios.map((x) => (x.id === u.id ? { ...x, pin: pinHash } : x)) }));
+        onLogin({ rol: u.rol, usuarioId: u.id, repartidorId: u.repartidorId || null });
+        return;
+      }
+      setErr("PIN incorrecto.");
     } catch (ex) {
       setErr("Error inesperado: " + ex.message);
     }
@@ -927,7 +947,7 @@ function Dashboard({ data, setData, tab, setTab, saving, error, setError, sessio
           />
         )}
 
-        {tab === "bancos" && isAdmin && <PorBanco porBanco={totales.porBanco} repartidores={repartidores} />}
+        {tab === "bancos" && isAdmin && <PorBanco comprobantes={comprobantes} repartidores={repartidores} />}
 
         {tab === "beneficiarios" && isAdmin && (
           <Beneficiarios
@@ -1487,10 +1507,8 @@ function Repartidores({ porRepartidor, registrarEntrega, addRepartidor, updateRe
             </div>
           </div>
 
-          <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 10, marginTop: 16 }}>
+          <div style={{ display: "grid", gridTemplateColumns: "1fr", gap: 10, marginTop: 16 }}>
             <MiniStat label="Cobrado en pedidos" value={money(r.totalCobrado)} />
-            <MiniStat label="Comisión generada" value={money(r.comision)} />
-            <MiniStat label="Ya entregado" value={money(r.entregado)} />
           </div>
 
           <div style={{ display: "flex", gap: 8, marginTop: 14, flexWrap: "wrap" }}>
@@ -1693,17 +1711,18 @@ function Usuarios({ usuarios, repartidores, addUsuario, updateUsuario, deleteUsu
   const [empNombre, setEmpNombre] = useState(empresa?.nombre || "");
   const [empTelefono, setEmpTelefono] = useState(empresa?.telefono || "");
 
-  function handleAdd(e) {
+  async function handleAdd(e) {
     e.preventDefault();
     setErr("");
     if (!nuevo.nombre || !nuevo.usuario) return setErr("Completa el nombre y el usuario.");
     if (nuevo.pin.length < 4) return setErr("El PIN debe tener al menos 4 dígitos.");
     if (usuarios.some((u) => u.usuario.toLowerCase() === nuevo.usuario.toLowerCase().trim())) return setErr("Ese nombre de usuario ya existe.");
     if (nuevo.rol === "Repartidor" && !nuevo.repartidorId) return setErr("Selecciona a qué repartidor pertenece esta cuenta.");
+    const pinHash = await hashPin(nuevo.pin);
     addUsuario({
       nombre: nuevo.nombre,
       usuario: nuevo.usuario.toLowerCase().trim(),
-      pin: nuevo.pin,
+      pin: pinHash,
       rol: nuevo.rol,
       repartidorId: nuevo.rol === "Repartidor" ? nuevo.repartidorId : null,
     });
@@ -1838,9 +1857,10 @@ function Usuarios({ usuarios, repartidores, addUsuario, updateUsuario, deleteUsu
                 <>
                   <input value={editPin} onChange={(e) => setEditPin(e.target.value)} placeholder="Nuevo PIN" style={{ ...inputStyle, width: 100, padding: "6px 8px" }} />
                   <button
-                    onClick={() => {
+                    onClick={async () => {
                       if (editPin.length < 4) return;
-                      updateUsuario(u.id, { pin: editPin });
+                      const pinHash = await hashPin(editPin);
+                      updateUsuario(u.id, { pin: pinHash });
                       setEditingId(null);
                       setEditPin("");
                     }}
@@ -2651,7 +2671,11 @@ function Caja({ turnosCaja, comprobantes, abrirCaja, cerrarCaja, deleteTurnoCaja
   const [fechaCierre, setFechaCierre] = useState(new Date().toISOString().split("T")[0]);
 
   const turnoAbierto = turnosCaja.find((t) => t.estado === "abierta");
-  const cerrados = turnosCaja.filter((t) => t.estado === "cerrada");
+  const [buscarDesde, setBuscarDesde] = useState("");
+  const [buscarHasta, setBuscarHasta] = useState("");
+  const cerrados = turnosCaja
+    .filter((t) => t.estado === "cerrada")
+    .filter((t) => (!buscarDesde || t.fechaCierre >= buscarDesde) && (!buscarHasta || t.fechaCierre <= buscarHasta));
 
   function ingresosDesde(cuentaNombre, desdeISO) {
     return comprobantes
@@ -2812,7 +2836,31 @@ function Caja({ turnosCaja, comprobantes, abrirCaja, cerrarCaja, deleteTurnoCaja
 
       <Card>
         <div style={{ fontWeight: 700, fontSize: 14, marginBottom: 12 }}>Historial de turnos</div>
-        {cerrados.length === 0 && <div style={{ fontSize: 13, color: "#A99C8C" }}>Todavía no has cerrado ningún turno de caja.</div>}
+        <div style={{ display: "flex", gap: 10, alignItems: "end", flexWrap: "wrap", marginBottom: 14 }}>
+          <div style={{ flex: "1 1 180px" }}>
+            <Field label="Desde">
+              <DateField value={buscarDesde} onChange={setBuscarDesde} />
+            </Field>
+          </div>
+          <div style={{ flex: "1 1 180px" }}>
+            <Field label="Hasta">
+              <DateField value={buscarHasta} onChange={setBuscarHasta} />
+            </Field>
+          </div>
+          {(buscarDesde || buscarHasta) && (
+            <button
+              onClick={() => { setBuscarDesde(""); setBuscarHasta(""); }}
+              style={{ background: "none", border: "1px solid rgba(255,255,255,0.14)", color: "#A99C8C", borderRadius: 8, padding: "9px 12px", fontWeight: 600, fontSize: 12.5, height: 38 }}
+            >
+              Quitar fechas
+            </button>
+          )}
+        </div>
+        {cerrados.length === 0 && (
+          <div style={{ fontSize: 13, color: "#A99C8C" }}>
+            {buscarDesde || buscarHasta ? "No hay turnos cerrados en ese rango de fechas." : "Todavía no has cerrado ningún turno de caja."}
+          </div>
+        )}
         <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
           {cerrados.map((t) => {
             const diferenciaTotal = t.cuentas.reduce((s, c) => s + (Number(c.montoFinal) - Number(c.montoInicial) - Number(c.ingresos || 0)), 0);
@@ -2925,10 +2973,24 @@ function Actividad({ logs }) {
   );
 }
 
-function PorBanco({ porBanco, repartidores }) {
+function PorBanco({ comprobantes, repartidores }) {
   const [abierto, setAbierto] = useState(null);
   const [query, setQuery] = useState("");
+  const [filtroFecha, setFiltroFecha] = useState("");
   const nombreRepartidor = (id) => repartidores.find((r) => r.id === id)?.nombre || "—";
+
+  const porBanco = useMemo(() => {
+    const base = filtroFecha ? comprobantes.filter((c) => c.fecha && c.fecha.startsWith(filtroFecha)) : comprobantes;
+    const nombresBanco = [...new Set(base.map((c) => (c.banco && c.banco.trim() ? c.banco.trim() : "Sin banco especificado")))];
+    return nombresBanco
+      .map((nombre) => {
+        const propios = base.filter((c) => (c.banco && c.banco.trim() ? c.banco.trim() : "Sin banco especificado") === nombre);
+        const validos = propios.filter((c) => !c.duplicado);
+        const ingresos = validos.reduce((s, c) => s + Number(c.monto), 0);
+        return { nombre, ingresos, cantidad: validos.length, comprobantes: propios };
+      })
+      .sort((a, b) => b.ingresos - a.ingresos);
+  }, [filtroFecha, comprobantes]);
 
   const totalGeneral = porBanco.reduce((s, b) => s + b.ingresos, 0);
 
@@ -2959,17 +3021,33 @@ function PorBanco({ porBanco, repartidores }) {
         />
       </div>
 
-      {porBanco.length === 0 && <Card style={{ textAlign: "center", color: "#A99C8C", fontSize: 13.5 }}>Todavía no hay comprobantes registrados.</Card>}
+      <div style={{ display: "flex", gap: 10, alignItems: "end", flexWrap: "wrap" }}>
+        <div style={{ flex: "1 1 220px" }}>
+          <Field label="Ver solo un día específico">
+            <DateField value={filtroFecha} onChange={setFiltroFecha} />
+          </Field>
+        </div>
+        {filtroFecha && (
+          <button
+            onClick={() => setFiltroFecha("")}
+            style={{ background: "none", border: "1px solid rgba(255,255,255,0.14)", color: "#A99C8C", borderRadius: 8, padding: "9px 12px", fontWeight: 600, fontSize: 12.5, height: 38 }}
+          >
+            Quitar fecha
+          </button>
+        )}
+      </div>
+
+      {porBanco.length === 0 && <Card style={{ textAlign: "center", color: "#A99C8C", fontSize: 13.5 }}>{filtroFecha ? "No hay comprobantes en ese día." : "Todavía no hay comprobantes registrados."}</Card>}
       {porBanco.length > 0 && filtrados.length === 0 && <Card style={{ textAlign: "center", color: "#A99C8C", fontSize: 13.5 }}>No se encontró ningún banco con "{query}".</Card>}
 
       {filtrados.map((b) => (
         <Card key={b.nombre}>
           <button
             onClick={() => setAbierto(abierto === b.nombre ? null : b.nombre)}
-            style={{ display: "flex", justifyContent: "space-between", alignItems: "center", width: "100%", background: "none", border: "none", padding: 0, cursor: "pointer" }}
+            style={{ display: "flex", justifyContent: "space-between", alignItems: "center", width: "100%", background: "none", border: "none", padding: 0, cursor: "pointer", color: "#F3EEE7" }}
           >
             <div style={{ textAlign: "left" }}>
-              <div style={{ fontWeight: 700, fontSize: 15 }}>{b.nombre}</div>
+              <div style={{ fontWeight: 700, fontSize: 15, color: "#F3EEE7" }}>{b.nombre}</div>
               <div style={{ fontSize: 12, color: "#A99C8C" }}>{b.cantidad} comprobante{b.cantidad !== 1 ? "s" : ""}</div>
             </div>
             <div className="mono" style={{ fontWeight: 700, fontSize: 15, color: "#F97316" }}>{money(b.ingresos)}</div>
@@ -2980,7 +3058,7 @@ function PorBanco({ porBanco, repartidores }) {
               {b.comprobantes.map((c) => (
                 <div key={c.id} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", background: "rgba(255,255,255,0.03)", borderRadius: 8, padding: "8px 12px" }}>
                   <div>
-                    <span className="mono" style={{ fontWeight: 600, fontSize: 13.5 }}>{money(c.monto)}</span>
+                    <span className="mono" style={{ fontWeight: 600, fontSize: 13.5, color: "#F3EEE7" }}>{money(c.monto)}</span>
                     {c.duplicado && (
                       <span style={{ fontSize: 10.5, fontWeight: 700, color: "#F87171", background: "rgba(248,113,113,0.14)", padding: "2px 6px", borderRadius: 20, marginLeft: 6 }}>DUPLICADO</span>
                     )}
