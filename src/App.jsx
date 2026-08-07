@@ -552,6 +552,22 @@ function Dashboard({ data, setData, tab, setTab, saving, error, setError, sessio
   function handleSubmitComprobante(e) {
     if (e && e.preventDefault) e.preventDefault();
     if (!form.monto || !form.referencia || !form.fecha) return;
+
+    const turnoAbierto = turnosCaja.find((t) => t.estado === "abierta");
+    if (!turnoAbierto) {
+      setError('Primero debes abrir la caja antes de registrar comprobantes. Ve a la pestaña "Caja".');
+      return;
+    }
+    if (!form.banco) {
+      setError("Selecciona el banco o plataforma de este comprobante.");
+      return;
+    }
+    const cuentaAbierta = turnoAbierto.cuentas.some((c) => c.cuenta === form.banco);
+    if (!cuentaAbierta) {
+      setError(`Primero abre la cuenta "${form.banco}" en la pestaña Caja (puedes agregarla al turno que ya tienes abierto) antes de registrar este comprobante.`);
+      return;
+    }
+
     const comisionManual = form.comisionManual === "" || form.comisionManual === null || form.comisionManual === undefined ? null : Number(form.comisionManual);
     const dup = isDuplicate(form, comprobantes, editingComprobanteId);
 
@@ -666,6 +682,23 @@ function Dashboard({ data, setData, tab, setTab, saving, error, setError, sessio
     registrarLog("Abrió caja", cuentas.map((c) => `${c.cuenta}: ${money(c.monto)}`).join(" · "));
   }
 
+  function agregarCuentaATurno(turnoId, cuenta, montoInicial) {
+    const turno = turnosCaja.find((t) => t.id === turnoId);
+    if (!turno) return;
+    if (turno.cuentas.some((c) => c.cuenta === cuenta)) {
+      setError(`La cuenta "${cuenta}" ya está abierta en este turno.`);
+      return;
+    }
+    updateData({
+      turnosCaja: turnosCaja.map((t) =>
+        t.id === turnoId
+          ? { ...t, cuentas: [...t.cuentas, { cuenta, montoInicial: Number(montoInicial), montoFinal: null, horaApertura: new Date().toISOString() }] }
+          : t
+      ),
+    });
+    registrarLog("Agregó cuenta a caja abierta", `${cuenta}: ${money(montoInicial)}`);
+  }
+
   function calcularIngresosCuenta(cuentaNombre, desde, hasta) {
     return comprobantes
       .filter((c) => c.banco === cuentaNombre && !c.duplicado && new Date(c.fecha) >= new Date(desde) && (!hasta || new Date(c.fecha) <= new Date(hasta)))
@@ -682,7 +715,7 @@ function Dashboard({ data, setData, tab, setTab, saving, error, setError, sessio
               ...t,
               cuentas: t.cuentas.map((c) => ({
                 ...c,
-                ingresos: calcularIngresosCuenta(c.cuenta, t.horaApertura, ahora),
+                ingresos: calcularIngresosCuenta(c.cuenta, c.horaApertura || t.horaApertura, ahora),
                 montoFinal: Number(montosFinales[c.cuenta] || 0),
               })),
               notaCierre: nota || "",
@@ -959,7 +992,14 @@ function Dashboard({ data, setData, tab, setTab, saving, error, setError, sessio
         )}
 
         {tab === "caja" && isAdmin && (
-          <Caja turnosCaja={turnosCaja} comprobantes={comprobantes} abrirCaja={abrirCaja} cerrarCaja={cerrarCaja} deleteTurnoCaja={deleteTurnoCaja} />
+          <Caja
+            turnosCaja={turnosCaja}
+            comprobantes={comprobantes}
+            abrirCaja={abrirCaja}
+            cerrarCaja={cerrarCaja}
+            deleteTurnoCaja={deleteTurnoCaja}
+            agregarCuentaATurno={agregarCuentaATurno}
+          />
         )}
 
         {tab === "usuarios" && isAdmin && (
@@ -2659,7 +2699,7 @@ function Deudores({ porDeudor, movimientosDeuda, addDeudor, updateDeudor, delete
   );
 }
 
-function Caja({ turnosCaja, comprobantes, abrirCaja, cerrarCaja, deleteTurnoCaja }) {
+function Caja({ turnosCaja, comprobantes, abrirCaja, cerrarCaja, deleteTurnoCaja, agregarCuentaATurno }) {
   const OPCIONES_CUENTA = ["Efectivo", ...BANCOS_RD];
 
   const [filas, setFilas] = useState([{ cuenta: "Efectivo", monto: "" }]);
@@ -2667,6 +2707,8 @@ function Caja({ turnosCaja, comprobantes, abrirCaja, cerrarCaja, deleteTurnoCaja
   const [fechaApertura, setFechaApertura] = useState(new Date().toISOString().split("T")[0]);
 
   const [cierreForm, setCierreForm] = useState({});
+  const [nuevaCuenta, setNuevaCuenta] = useState("");
+  const [nuevoMontoInicial, setNuevoMontoInicial] = useState("");
   const [notaCierre, setNotaCierre] = useState("");
   const [fechaCierre, setFechaCierre] = useState(new Date().toISOString().split("T")[0]);
 
@@ -2784,7 +2826,7 @@ function Caja({ turnosCaja, comprobantes, abrirCaja, cerrarCaja, deleteTurnoCaja
 
           <div style={{ display: "flex", flexDirection: "column", gap: 8, marginBottom: 14 }}>
             {turnoAbierto.cuentas.map((c) => {
-              const ingresos = ingresosDesde(c.cuenta, turnoAbierto.horaApertura);
+              const ingresos = ingresosDesde(c.cuenta, c.horaApertura || turnoAbierto.horaApertura);
               const esperado = Number(c.montoInicial) + ingresos;
               return (
                 <div key={c.cuenta} style={{ background: "rgba(255,255,255,0.04)", borderRadius: 8, padding: "10px 12px" }}>
@@ -2798,6 +2840,39 @@ function Caja({ turnosCaja, comprobantes, abrirCaja, cerrarCaja, deleteTurnoCaja
                 </div>
               );
             })}
+          </div>
+
+          <div style={{ borderTop: "1px solid rgba(255,255,255,0.1)", paddingTop: 12, marginBottom: 14 }}>
+            <div style={{ fontSize: 12.5, color: "#A99C8C", marginBottom: 8 }}>
+              ¿Llegó una transferencia de un banco que no abriste hoy? Agrégalo aquí sin cerrar el turno:
+            </div>
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+              <select value={nuevaCuenta} onChange={(e) => setNuevaCuenta(e.target.value)} style={{ ...inputStyle, flex: "1 1 200px" }}>
+                <option value="">Selecciona cuenta…</option>
+                {OPCIONES_CUENTA.filter((op) => !turnoAbierto.cuentas.some((c) => c.cuenta === op)).map((op) => (
+                  <option key={op} value={op}>{op}</option>
+                ))}
+              </select>
+              <input
+                type="number"
+                step="0.01"
+                placeholder="Monto inicial"
+                value={nuevoMontoInicial}
+                onChange={(e) => setNuevoMontoInicial(e.target.value)}
+                style={{ ...inputStyle, flex: "1 1 140px" }}
+              />
+              <button
+                onClick={() => {
+                  if (!nuevaCuenta || nuevoMontoInicial === "") return;
+                  agregarCuentaATurno(turnoAbierto.id, nuevaCuenta, nuevoMontoInicial);
+                  setNuevaCuenta("");
+                  setNuevoMontoInicial("");
+                }}
+                style={{ background: "#34D399", color: "#1C140E", border: "none", borderRadius: 8, padding: "9px 14px", fontWeight: 700, fontSize: 12.5 }}
+              >
+                Agregar cuenta
+              </button>
+            </div>
           </div>
 
           <div style={{ fontSize: 12.5, color: "#A99C8C", marginBottom: 10 }}>Cuenta el efectivo/saldo real de cada una ahora para cerrar el turno:</div>
