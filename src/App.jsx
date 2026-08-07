@@ -138,7 +138,6 @@ const TABS = [
   { id: "resumen", label: "Resumen", icon: TrendingUp },
   { id: "comprobantes", label: "Comprobantes", icon: Receipt },
   { id: "repartidores", label: "Repartidores", icon: Users },
-  { id: "pagos", label: "Historial de pagos", icon: History },
   { id: "bancos", label: "Por banco", icon: Landmark },
   { id: "beneficiarios", label: "Beneficiarios", icon: UserCheck },
   { id: "caja", label: "Caja", icon: PiggyBank },
@@ -647,17 +646,28 @@ function Dashboard({ data, setData, tab, setTab, saving, error, setError, sessio
     registrarLog("Abrió caja", cuentas.map((c) => `${c.cuenta}: ${money(c.monto)}`).join(" · "));
   }
 
+  function calcularIngresosCuenta(cuentaNombre, desde, hasta) {
+    return comprobantes
+      .filter((c) => c.banco === cuentaNombre && !c.duplicado && new Date(c.fecha) >= new Date(desde) && (!hasta || new Date(c.fecha) <= new Date(hasta)))
+      .reduce((s, c) => s + Number(c.monto), 0);
+  }
+
   function cerrarCaja(id, montosFinales, nota, fecha) {
     // montosFinales: { "Efectivo": 480, "Banco Popular": 1200 }
+    const ahora = new Date().toISOString();
     updateData({
       turnosCaja: turnosCaja.map((t) =>
         t.id === id
           ? {
               ...t,
-              cuentas: t.cuentas.map((c) => ({ ...c, montoFinal: Number(montosFinales[c.cuenta] || 0) })),
+              cuentas: t.cuentas.map((c) => ({
+                ...c,
+                ingresos: calcularIngresosCuenta(c.cuenta, t.horaApertura, ahora),
+                montoFinal: Number(montosFinales[c.cuenta] || 0),
+              })),
               notaCierre: nota || "",
               fechaCierre: fecha || new Date().toISOString().split("T")[0],
-              horaCierre: new Date().toISOString(),
+              horaCierre: ahora,
               estado: "cerrada",
             }
           : t
@@ -917,10 +927,6 @@ function Dashboard({ data, setData, tab, setTab, saving, error, setError, sessio
           />
         )}
 
-        {tab === "pagos" && isAdmin && (
-          <HistorialPagos entregas={entregas} comprobantes={comprobantes} repartidores={repartidores} deleteEntrega={deleteEntrega} />
-        )}
-
         {tab === "bancos" && isAdmin && <PorBanco porBanco={totales.porBanco} repartidores={repartidores} />}
 
         {tab === "beneficiarios" && isAdmin && (
@@ -933,7 +939,7 @@ function Dashboard({ data, setData, tab, setTab, saving, error, setError, sessio
         )}
 
         {tab === "caja" && isAdmin && (
-          <Caja turnosCaja={turnosCaja} abrirCaja={abrirCaja} cerrarCaja={cerrarCaja} deleteTurnoCaja={deleteTurnoCaja} />
+          <Caja turnosCaja={turnosCaja} comprobantes={comprobantes} abrirCaja={abrirCaja} cerrarCaja={cerrarCaja} deleteTurnoCaja={deleteTurnoCaja} />
         )}
 
         {tab === "usuarios" && isAdmin && (
@@ -2633,7 +2639,7 @@ function Deudores({ porDeudor, movimientosDeuda, addDeudor, updateDeudor, delete
   );
 }
 
-function Caja({ turnosCaja, abrirCaja, cerrarCaja, deleteTurnoCaja }) {
+function Caja({ turnosCaja, comprobantes, abrirCaja, cerrarCaja, deleteTurnoCaja }) {
   const OPCIONES_CUENTA = ["Efectivo", ...BANCOS_RD];
 
   const [filas, setFilas] = useState([{ cuenta: "Efectivo", monto: "" }]);
@@ -2646,6 +2652,12 @@ function Caja({ turnosCaja, abrirCaja, cerrarCaja, deleteTurnoCaja }) {
 
   const turnoAbierto = turnosCaja.find((t) => t.estado === "abierta");
   const cerrados = turnosCaja.filter((t) => t.estado === "cerrada");
+
+  function ingresosDesde(cuentaNombre, desdeISO) {
+    return comprobantes
+      .filter((c) => c.banco === cuentaNombre && !c.duplicado && new Date(c.fecha) >= new Date(desdeISO))
+      .reduce((s, c) => s + Number(c.monto), 0);
+  }
 
   function actualizarFila(i, campo, valor) {
     setFilas(filas.map((f, idx) => (idx === i ? { ...f, [campo]: valor } : f)));
@@ -2680,7 +2692,7 @@ function Caja({ turnosCaja, abrirCaja, cerrarCaja, deleteTurnoCaja }) {
     <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
       <div className="display" style={{ fontWeight: 700, fontSize: 18 }}>Caja</div>
       <div style={{ fontSize: 12.5, color: "#A99C8C" }}>
-        Abre la caja anotando con cuánto empiezas el día en efectivo y en cada cuenta bancaria. Al cerrar, cuentas cuánto quedó en cada una y ves la diferencia.
+        Abre la caja anotando con cuánto empiezas el día en efectivo y en cada cuenta bancaria. Mientras está abierta, cada cuenta suma automáticamente los comprobantes que vayas registrando de ese banco. Al cerrar, cuentas cuánto quedó realmente y ves la diferencia contra lo esperado.
       </div>
 
       {!turnoAbierto ? (
@@ -2747,15 +2759,24 @@ function Caja({ turnosCaja, abrirCaja, cerrarCaja, deleteTurnoCaja }) {
           </div>
 
           <div style={{ display: "flex", flexDirection: "column", gap: 8, marginBottom: 14 }}>
-            {turnoAbierto.cuentas.map((c) => (
-              <div key={c.cuenta} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", background: "rgba(255,255,255,0.04)", borderRadius: 8, padding: "8px 12px" }}>
-                <span style={{ fontSize: 13, fontWeight: 600 }}>{c.cuenta}</span>
-                <span className="mono" style={{ fontSize: 13 }}>Inicial: {money(c.montoInicial)}</span>
-              </div>
-            ))}
+            {turnoAbierto.cuentas.map((c) => {
+              const ingresos = ingresosDesde(c.cuenta, turnoAbierto.horaApertura);
+              const esperado = Number(c.montoInicial) + ingresos;
+              return (
+                <div key={c.cuenta} style={{ background: "rgba(255,255,255,0.04)", borderRadius: 8, padding: "10px 12px" }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                    <span style={{ fontSize: 13.5, fontWeight: 700 }}>{c.cuenta}</span>
+                    <span className="mono" style={{ fontSize: 14, fontWeight: 700, color: "#F97316" }}>Esperado: {money(esperado)}</span>
+                  </div>
+                  <div style={{ fontSize: 11.5, color: "#A99C8C", marginTop: 3 }}>
+                    Inicial {money(c.montoInicial)} {ingresos > 0 ? `+ ingresos registrados ${money(ingresos)}` : "· sin ingresos registrados todavía"}
+                  </div>
+                </div>
+              );
+            })}
           </div>
 
-          <div style={{ fontSize: 12.5, color: "#A99C8C", marginBottom: 10 }}>Cuenta el efectivo/saldo de cada una ahora para cerrar el turno:</div>
+          <div style={{ fontSize: 12.5, color: "#A99C8C", marginBottom: 10 }}>Cuenta el efectivo/saldo real de cada una ahora para cerrar el turno:</div>
           <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
             {turnoAbierto.cuentas.map((c) => (
               <div key={c.cuenta} style={{ display: "flex", gap: 8, alignItems: "center" }}>
@@ -2794,7 +2815,7 @@ function Caja({ turnosCaja, abrirCaja, cerrarCaja, deleteTurnoCaja }) {
         {cerrados.length === 0 && <div style={{ fontSize: 13, color: "#A99C8C" }}>Todavía no has cerrado ningún turno de caja.</div>}
         <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
           {cerrados.map((t) => {
-            const diferenciaTotal = t.cuentas.reduce((s, c) => s + (Number(c.montoFinal) - Number(c.montoInicial)), 0);
+            const diferenciaTotal = t.cuentas.reduce((s, c) => s + (Number(c.montoFinal) - Number(c.montoInicial) - Number(c.ingresos || 0)), 0);
             return (
               <div key={t.id} style={{ background: "rgba(255,255,255,0.03)", borderRadius: 8, padding: "10px 12px" }}>
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
@@ -2812,12 +2833,13 @@ function Caja({ turnosCaja, abrirCaja, cerrarCaja, deleteTurnoCaja }) {
                 </div>
                 <div style={{ display: "flex", flexDirection: "column", gap: 4, marginTop: 8 }}>
                   {t.cuentas.map((c) => {
-                    const diferencia = Number(c.montoFinal) - Number(c.montoInicial);
+                    const esperado = Number(c.montoInicial) + Number(c.ingresos || 0);
+                    const diferencia = Number(c.montoFinal) - esperado;
                     return (
-                      <div key={c.cuenta} style={{ display: "flex", justifyContent: "space-between", fontSize: 12.5 }}>
+                      <div key={c.cuenta} style={{ display: "flex", justifyContent: "space-between", fontSize: 12.5, flexWrap: "wrap", gap: 4 }}>
                         <span style={{ color: "#C9BFB2" }}>{c.cuenta}</span>
                         <span className="mono">
-                          {money(c.montoInicial)} → {money(c.montoFinal)}{" "}
+                          Inicial {money(c.montoInicial)} + Ingresos {money(c.ingresos || 0)} = Esperado {money(esperado)} → Final {money(c.montoFinal)}{" "}
                           <span style={{ color: diferencia >= 0 ? "#34D399" : "#D64545", fontWeight: 700 }}>
                             ({diferencia >= 0 ? "+" : ""}{money(diferencia)})
                           </span>
