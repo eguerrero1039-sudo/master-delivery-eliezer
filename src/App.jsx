@@ -126,6 +126,10 @@ function normalizeData(parsed) {
 }
 
 
+function coincideBanco(bancoComprobante, cuentaNombre) {
+  return (bancoComprobante || "").trim().toLowerCase() === (cuentaNombre || "").trim().toLowerCase();
+}
+
 function isDuplicate(nuevo, lista, excludeId) {
   return lista.some(
     (c) =>
@@ -562,7 +566,7 @@ function Dashboard({ data, setData, tab, setTab, saving, error, setError, sessio
       setError("Selecciona el banco o plataforma de este comprobante.");
       return;
     }
-    const cuentaAbierta = turnoAbierto.cuentas.some((c) => c.cuenta === form.banco);
+    const cuentaAbierta = turnoAbierto.cuentas.some((c) => coincideBanco(c.cuenta, form.banco));
     if (!cuentaAbierta) {
       setError(`Primero abre la cuenta "${form.banco}" en la pestaña Caja (puedes agregarla al turno que ya tienes abierto) antes de registrar este comprobante.`);
       return;
@@ -582,12 +586,12 @@ function Dashboard({ data, setData, tab, setTab, saving, error, setError, sessio
     if (editingComprobanteId) {
       updateData({
         comprobantes: comprobantes.map((c) =>
-          c.id === editingComprobanteId ? { ...c, ...form, monto: Number(form.monto), comisionManual } : c
+          c.id === editingComprobanteId ? { ...c, ...form, monto: Number(form.monto), comisionManual, turnoId: c.turnoId || turnoAbierto.id } : c
         ),
       });
       registrarLog("Editó comprobante", `Ref. ${form.referencia} · ${money(Number(form.monto))}`);
     } else {
-      const nuevo = { ...form, id: "c" + Date.now(), monto: Number(form.monto), comisionManual };
+      const nuevo = { ...form, id: "c" + Date.now(), monto: Number(form.monto), comisionManual, turnoId: turnoAbierto.id };
       updateData({ comprobantes: [nuevo, ...comprobantes] });
       registrarLog("Registró comprobante", `Ref. ${form.referencia} · ${money(Number(form.monto))}`);
     }
@@ -685,7 +689,7 @@ function Dashboard({ data, setData, tab, setTab, saving, error, setError, sessio
   function agregarCuentaATurno(turnoId, cuenta, montoInicial) {
     const turno = turnosCaja.find((t) => t.id === turnoId);
     if (!turno) return;
-    if (turno.cuentas.some((c) => c.cuenta === cuenta)) {
+    if (turno.cuentas.some((c) => coincideBanco(c.cuenta, cuenta))) {
       setError(`La cuenta "${cuenta}" ya está abierta en este turno.`);
       return;
     }
@@ -699,9 +703,9 @@ function Dashboard({ data, setData, tab, setTab, saving, error, setError, sessio
     registrarLog("Agregó cuenta a caja abierta", `${cuenta}: ${money(montoInicial)}`);
   }
 
-  function calcularIngresosCuenta(cuentaNombre, desde, hasta) {
+  function calcularIngresosCuenta(cuentaNombre, turnoId) {
     return comprobantes
-      .filter((c) => c.banco === cuentaNombre && !c.duplicado && new Date(c.fecha) >= new Date(desde) && (!hasta || new Date(c.fecha) <= new Date(hasta)))
+      .filter((c) => coincideBanco(c.banco, cuentaNombre) && !c.duplicado && c.turnoId === turnoId)
       .reduce((s, c) => s + Number(c.monto), 0);
   }
 
@@ -715,7 +719,7 @@ function Dashboard({ data, setData, tab, setTab, saving, error, setError, sessio
               ...t,
               cuentas: t.cuentas.map((c) => ({
                 ...c,
-                ingresos: calcularIngresosCuenta(c.cuenta, c.horaApertura || t.horaApertura, ahora),
+                ingresos: calcularIngresosCuenta(c.cuenta, t.id),
                 montoFinal: Number(montosFinales[c.cuenta] || 0),
               })),
               notaCierre: nota || "",
@@ -2719,9 +2723,9 @@ function Caja({ turnosCaja, comprobantes, abrirCaja, cerrarCaja, deleteTurnoCaja
     .filter((t) => t.estado === "cerrada")
     .filter((t) => (!buscarDesde || t.fechaCierre >= buscarDesde) && (!buscarHasta || t.fechaCierre <= buscarHasta));
 
-  function ingresosDesde(cuentaNombre, desdeISO) {
+  function ingresosDesde(cuentaNombre, turnoId) {
     return comprobantes
-      .filter((c) => c.banco === cuentaNombre && !c.duplicado && new Date(c.fecha) >= new Date(desdeISO))
+      .filter((c) => coincideBanco(c.banco, cuentaNombre) && !c.duplicado && c.turnoId === turnoId)
       .reduce((s, c) => s + Number(c.monto), 0);
   }
 
@@ -2826,7 +2830,7 @@ function Caja({ turnosCaja, comprobantes, abrirCaja, cerrarCaja, deleteTurnoCaja
 
           <div style={{ display: "flex", flexDirection: "column", gap: 8, marginBottom: 14 }}>
             {turnoAbierto.cuentas.map((c) => {
-              const ingresos = ingresosDesde(c.cuenta, c.horaApertura || turnoAbierto.horaApertura);
+              const ingresos = ingresosDesde(c.cuenta, turnoAbierto.id);
               const esperado = Number(c.montoInicial) + ingresos;
               return (
                 <div key={c.cuenta} style={{ background: "rgba(255,255,255,0.04)", borderRadius: 8, padding: "10px 12px" }}>
