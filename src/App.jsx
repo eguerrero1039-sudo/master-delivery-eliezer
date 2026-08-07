@@ -118,7 +118,9 @@ function normalizeData(parsed) {
     fondos: Array.isArray(parsed.fondos) ? parsed.fondos : [],
     deudores: Array.isArray(parsed.deudores) ? parsed.deudores : [],
     movimientosDeuda: Array.isArray(parsed.movimientosDeuda) ? parsed.movimientosDeuda : [],
-    turnosCaja: Array.isArray(parsed.turnosCaja) ? parsed.turnosCaja : [],
+    turnosCaja: (Array.isArray(parsed.turnosCaja) ? parsed.turnosCaja : []).map((t) =>
+      Array.isArray(t.cuentas) ? t : { ...t, cuentas: [{ cuenta: "Efectivo", montoInicial: t.montoInicial ?? 0, montoFinal: t.montoFinal ?? null }] }
+    ),
     logs: Array.isArray(parsed.logs) ? parsed.logs : [],
   };
 }
@@ -139,9 +141,7 @@ const TABS = [
   { id: "pagos", label: "Historial de pagos", icon: History },
   { id: "bancos", label: "Por banco", icon: Landmark },
   { id: "beneficiarios", label: "Beneficiarios", icon: UserCheck },
-  { id: "deudores", label: "Clientes con deuda", icon: CreditCard },
   { id: "caja", label: "Caja", icon: PiggyBank },
-  { id: "gastos", label: "Gastos", icon: Wallet },
   { id: "usuarios", label: "Usuarios", icon: Shield },
   { id: "actividad", label: "Actividad", icon: Activity },
 ];
@@ -631,31 +631,39 @@ function Dashboard({ data, setData, tab, setTab, saving, error, setError, sessio
     registrarLog("Eliminó movimiento de deuda", id);
   }
 
-  function abrirCaja(montoInicial, nota, fecha) {
+  function abrirCaja(cuentas, nota, fecha) {
+    // cuentas: [{ cuenta: "Efectivo", montoInicial: 500 }, ...]
     const nuevo = {
       id: "tc" + Date.now(),
-      montoInicial: Number(montoInicial),
+      cuentas: cuentas.map((c) => ({ cuenta: c.cuenta, montoInicial: Number(c.monto), montoFinal: null })),
       notaApertura: nota || "",
       fechaApertura: fecha || new Date().toISOString().split("T")[0],
       horaApertura: new Date().toISOString(),
       estado: "abierta",
-      montoFinal: null,
       notaCierre: "",
       fechaCierre: null,
     };
     updateData({ turnosCaja: [nuevo, ...turnosCaja] });
-    registrarLog("Abrió caja", money(montoInicial));
+    registrarLog("Abrió caja", cuentas.map((c) => `${c.cuenta}: ${money(c.monto)}`).join(" · "));
   }
 
-  function cerrarCaja(id, montoFinal, nota, fecha) {
+  function cerrarCaja(id, montosFinales, nota, fecha) {
+    // montosFinales: { "Efectivo": 480, "Banco Popular": 1200 }
     updateData({
       turnosCaja: turnosCaja.map((t) =>
         t.id === id
-          ? { ...t, montoFinal: Number(montoFinal), notaCierre: nota || "", fechaCierre: fecha || new Date().toISOString().split("T")[0], horaCierre: new Date().toISOString(), estado: "cerrada" }
+          ? {
+              ...t,
+              cuentas: t.cuentas.map((c) => ({ ...c, montoFinal: Number(montosFinales[c.cuenta] || 0) })),
+              notaCierre: nota || "",
+              fechaCierre: fecha || new Date().toISOString().split("T")[0],
+              horaCierre: new Date().toISOString(),
+              estado: "cerrada",
+            }
           : t
       ),
     });
-    registrarLog("Cerró caja", money(montoFinal));
+    registrarLog("Cerró caja", Object.entries(montosFinales).map(([cuenta, monto]) => `${cuenta}: ${money(monto)}`).join(" · "));
   }
 
   function deleteTurnoCaja(id) {
@@ -800,7 +808,7 @@ function Dashboard({ data, setData, tab, setTab, saving, error, setError, sessio
           {(isAdmin ? TABS : TABS.filter((t) => t.id === "resumen")).map((t) => {
             const Icon = t.icon;
             const active = tab === t.id;
-            const badge = t.id === "deudores" ? totales.porDeudor.filter((d) => d.saldo > 0).length : 0;
+            const badge = 0;
             return (
               <button
                 key={t.id}
@@ -924,23 +932,9 @@ function Dashboard({ data, setData, tab, setTab, saving, error, setError, sessio
           />
         )}
 
-        {tab === "deudores" && isAdmin && (
-          <Deudores
-            porDeudor={totales.porDeudor}
-            movimientosDeuda={movimientosDeuda}
-            addDeudor={addDeudor}
-            updateDeudor={updateDeudor}
-            deleteDeudor={deleteDeudor}
-            addMovimientoDeuda={addMovimientoDeuda}
-            deleteMovimientoDeuda={deleteMovimientoDeuda}
-          />
-        )}
-
         {tab === "caja" && isAdmin && (
           <Caja turnosCaja={turnosCaja} abrirCaja={abrirCaja} cerrarCaja={cerrarCaja} deleteTurnoCaja={deleteTurnoCaja} />
         )}
-
-        {tab === "gastos" && isAdmin && <Gastos gastos={gastos} beneficiarios={beneficiarios} addGasto={addGasto} deleteGasto={deleteGasto} />}
 
         {tab === "usuarios" && isAdmin && (
           <Usuarios
@@ -977,7 +971,6 @@ function StatCard({ label, value, sub, accent }) {
 
 function Resumen({ totales, comprobantes }) {
   const duplicadosCount = comprobantes.filter((c) => c.duplicado).length;
-  const deudoresPendientes = totales.porDeudor.filter((d) => d.saldo > 0);
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
       <div style={{ display: "flex", gap: 14, flexWrap: "wrap" }}>
@@ -985,7 +978,6 @@ function Resumen({ totales, comprobantes }) {
         <StatCard label="COMISIONES GENERADAS" value={money(totales.totalComisiones)} sub="Lo que le corresponde a cada repartidor" accent="#F97316" />
         <StatCard label="PENDIENTE POR PAGAR" value={money(totales.pendientePagar)} sub="Saldo a favor de repartidores" accent="#FBBF24" />
         <StatCard label="GASTOS OPERATIVOS" value={money(totales.totalGastos)} sub="Combustible, mantenimiento, otros" accent="#D64545" />
-        <StatCard label="DEUDA POR COBRAR" value={money(totales.totalDeudaPendiente)} sub="Lo que te deben tus clientes" accent="#F87171" />
       </div>
 
       {duplicadosCount > 0 && (
@@ -998,25 +990,6 @@ function Resumen({ totales, comprobantes }) {
             <div style={{ fontSize: 13, color: "#FBBF24" }}>
               Total sin contabilizar por duplicados: <span className="mono">{money(totales.totalDuplicados)}</span>
             </div>
-          </div>
-        </Card>
-      )}
-
-      {deudoresPendientes.length > 0 && (
-        <Card style={{ borderColor: "rgba(248,113,113,0.35)", background: "rgba(248,113,113,0.10)" }}>
-          <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 10 }}>
-            <Bell size={18} color="#F87171" />
-            <div style={{ fontWeight: 700, fontSize: 14, color: "#F87171" }}>
-              {deudoresPendientes.length} cliente{deudoresPendientes.length > 1 ? "s" : ""} con deuda pendiente
-            </div>
-          </div>
-          <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-            {deudoresPendientes.map((d) => (
-              <div key={d.id} style={{ display: "flex", justifyContent: "space-between", fontSize: 13, color: "#F3EEE7" }}>
-                <span>{d.nombre}</span>
-                <span className="mono" style={{ fontWeight: 700, color: "#F87171" }}>{money(d.saldo)}</span>
-              </div>
-            ))}
           </div>
         </Card>
       )}
@@ -2661,28 +2634,45 @@ function Deudores({ porDeudor, movimientosDeuda, addDeudor, updateDeudor, delete
 }
 
 function Caja({ turnosCaja, abrirCaja, cerrarCaja, deleteTurnoCaja }) {
-  const [montoInicial, setMontoInicial] = useState("");
+  const OPCIONES_CUENTA = ["Efectivo", ...BANCOS_RD];
+
+  const [filas, setFilas] = useState([{ cuenta: "Efectivo", monto: "" }]);
   const [notaApertura, setNotaApertura] = useState("");
   const [fechaApertura, setFechaApertura] = useState(new Date().toISOString().split("T")[0]);
 
-  const [montoFinal, setMontoFinal] = useState("");
+  const [cierreForm, setCierreForm] = useState({});
   const [notaCierre, setNotaCierre] = useState("");
   const [fechaCierre, setFechaCierre] = useState(new Date().toISOString().split("T")[0]);
 
   const turnoAbierto = turnosCaja.find((t) => t.estado === "abierta");
   const cerrados = turnosCaja.filter((t) => t.estado === "cerrada");
 
+  function actualizarFila(i, campo, valor) {
+    setFilas(filas.map((f, idx) => (idx === i ? { ...f, [campo]: valor } : f)));
+  }
+
+  function agregarFila() {
+    setFilas([...filas, { cuenta: "", monto: "" }]);
+  }
+
+  function quitarFila(i) {
+    setFilas(filas.filter((_, idx) => idx !== i));
+  }
+
   function handleAbrir() {
-    if (!montoInicial) return;
-    abrirCaja(montoInicial, notaApertura, fechaApertura);
-    setMontoInicial("");
+    const validas = filas.filter((f) => f.cuenta && f.monto !== "");
+    if (validas.length === 0) return;
+    abrirCaja(validas, notaApertura, fechaApertura);
+    setFilas([{ cuenta: "Efectivo", monto: "" }]);
     setNotaApertura("");
   }
 
   function handleCerrar() {
-    if (!montoFinal || !turnoAbierto) return;
-    cerrarCaja(turnoAbierto.id, montoFinal, notaCierre, fechaCierre);
-    setMontoFinal("");
+    if (!turnoAbierto) return;
+    const completo = turnoAbierto.cuentas.every((c) => cierreForm[c.cuenta] !== undefined && cierreForm[c.cuenta] !== "");
+    if (!completo) return;
+    cerrarCaja(turnoAbierto.id, cierreForm, notaCierre, fechaCierre);
+    setCierreForm({});
     setNotaCierre("");
   }
 
@@ -2690,17 +2680,51 @@ function Caja({ turnosCaja, abrirCaja, cerrarCaja, deleteTurnoCaja }) {
     <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
       <div className="display" style={{ fontWeight: 700, fontSize: 18 }}>Caja</div>
       <div style={{ fontSize: 12.5, color: "#A99C8C" }}>
-        Abre la caja con el efectivo que tienes al empezar, y ciérrala al final contando cuánto quedó. Así ves la diferencia de cada turno y llevas el control de tu efectivo.
+        Abre la caja anotando con cuánto empiezas el día en efectivo y en cada cuenta bancaria. Al cerrar, cuentas cuánto quedó en cada una y ves la diferencia.
       </div>
 
       {!turnoAbierto ? (
         <Card style={{ borderColor: "rgba(52,211,153,0.3)", background: "rgba(52,211,153,0.06)" }}>
           <div style={{ fontWeight: 700, fontSize: 14, marginBottom: 4, color: "#34D399" }}>Caja cerrada — abre un nuevo turno</div>
-          <div style={{ fontSize: 12, color: "#A99C8C", marginBottom: 12 }}>Cuenta el efectivo con el que vas a empezar y regístralo.</div>
-          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 10 }}>
-            <Field label="Monto inicial (RD$)">
-              <input type="number" step="0.01" value={montoInicial} onChange={(e) => setMontoInicial(e.target.value)} style={inputStyle} placeholder="0.00" />
-            </Field>
+          <div style={{ fontSize: 12, color: "#A99C8C", marginBottom: 12 }}>Agrega cada cuenta con la que vas a empezar (efectivo y/o bancos) y su monto inicial.</div>
+
+          <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+            {filas.map((f, i) => (
+              <div key={i} style={{ display: "flex", gap: 8, alignItems: "center" }}>
+                <select
+                  value={f.cuenta}
+                  onChange={(e) => actualizarFila(i, "cuenta", e.target.value)}
+                  style={{ ...inputStyle, flex: "1 1 200px" }}
+                >
+                  <option value="">Selecciona cuenta…</option>
+                  {OPCIONES_CUENTA.map((op) => (
+                    <option key={op} value={op}>{op}</option>
+                  ))}
+                </select>
+                <input
+                  type="number"
+                  step="0.01"
+                  placeholder="Monto inicial"
+                  value={f.monto}
+                  onChange={(e) => actualizarFila(i, "monto", e.target.value)}
+                  style={{ ...inputStyle, flex: "1 1 140px" }}
+                />
+                {filas.length > 1 && (
+                  <button onClick={() => quitarFila(i)} style={{ background: "none", border: "none", color: "#D64545" }}>
+                    <X size={16} />
+                  </button>
+                )}
+              </div>
+            ))}
+          </div>
+          <button
+            onClick={agregarFila}
+            style={{ marginTop: 8, background: "none", border: "1px dashed rgba(255,255,255,0.2)", color: "#A99C8C", borderRadius: 8, padding: "7px 12px", fontWeight: 600, fontSize: 12.5, display: "flex", alignItems: "center", gap: 5 }}
+          >
+            <Plus size={13} /> Agregar otra cuenta
+          </button>
+
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10, marginTop: 14 }}>
             <Field label="Fecha de apertura">
               <DateField value={fechaApertura} onChange={setFechaApertura} />
             </Field>
@@ -2717,18 +2741,38 @@ function Caja({ turnosCaja, abrirCaja, cerrarCaja, deleteTurnoCaja }) {
         </Card>
       ) : (
         <Card style={{ borderColor: "rgba(249,115,22,0.35)", background: "rgba(249,115,22,0.08)" }}>
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 4 }}>
-            <div style={{ fontWeight: 700, fontSize: 14, color: "#F97316" }}>Caja abierta</div>
-            <div className="mono" style={{ fontWeight: 700, fontSize: 15 }}>{money(turnoAbierto.montoInicial)}</div>
-          </div>
+          <div style={{ fontWeight: 700, fontSize: 14, color: "#F97316", marginBottom: 4 }}>Caja abierta</div>
           <div style={{ fontSize: 12, color: "#A99C8C", marginBottom: 12 }}>
             Abierta el {turnoAbierto.fechaApertura}{turnoAbierto.notaApertura ? ` · ${turnoAbierto.notaApertura}` : ""}
           </div>
-          <div style={{ fontSize: 12.5, color: "#A99C8C", marginBottom: 10 }}>Cuenta el efectivo ahora y cierra el turno:</div>
-          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 10 }}>
-            <Field label="Monto final (RD$)">
-              <input type="number" step="0.01" value={montoFinal} onChange={(e) => setMontoFinal(e.target.value)} style={inputStyle} placeholder="0.00" />
-            </Field>
+
+          <div style={{ display: "flex", flexDirection: "column", gap: 8, marginBottom: 14 }}>
+            {turnoAbierto.cuentas.map((c) => (
+              <div key={c.cuenta} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", background: "rgba(255,255,255,0.04)", borderRadius: 8, padding: "8px 12px" }}>
+                <span style={{ fontSize: 13, fontWeight: 600 }}>{c.cuenta}</span>
+                <span className="mono" style={{ fontSize: 13 }}>Inicial: {money(c.montoInicial)}</span>
+              </div>
+            ))}
+          </div>
+
+          <div style={{ fontSize: 12.5, color: "#A99C8C", marginBottom: 10 }}>Cuenta el efectivo/saldo de cada una ahora para cerrar el turno:</div>
+          <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+            {turnoAbierto.cuentas.map((c) => (
+              <div key={c.cuenta} style={{ display: "flex", gap: 8, alignItems: "center" }}>
+                <span style={{ fontSize: 13, fontWeight: 600, flex: "1 1 160px" }}>{c.cuenta}</span>
+                <input
+                  type="number"
+                  step="0.01"
+                  placeholder="Monto final"
+                  value={cierreForm[c.cuenta] || ""}
+                  onChange={(e) => setCierreForm({ ...cierreForm, [c.cuenta]: e.target.value })}
+                  style={{ ...inputStyle, flex: "1 1 140px" }}
+                />
+              </div>
+            ))}
+          </div>
+
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10, marginTop: 14 }}>
             <Field label="Fecha de cierre">
               <DateField value={fechaCierre} onChange={setFechaCierre} />
             </Field>
@@ -2748,34 +2792,39 @@ function Caja({ turnosCaja, abrirCaja, cerrarCaja, deleteTurnoCaja }) {
       <Card>
         <div style={{ fontWeight: 700, fontSize: 14, marginBottom: 12 }}>Historial de turnos</div>
         {cerrados.length === 0 && <div style={{ fontSize: 13, color: "#A99C8C" }}>Todavía no has cerrado ningún turno de caja.</div>}
-        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+        <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
           {cerrados.map((t) => {
-            const diferencia = Number(t.montoFinal) - Number(t.montoInicial);
+            const diferenciaTotal = t.cuentas.reduce((s, c) => s + (Number(c.montoFinal) - Number(c.montoInicial)), 0);
             return (
               <div key={t.id} style={{ background: "rgba(255,255,255,0.03)", borderRadius: 8, padding: "10px 12px" }}>
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
                   <div style={{ fontSize: 12.5, color: "#A99C8C" }}>
                     {t.fechaApertura} → {t.fechaCierre}
                   </div>
-                  <button onClick={() => deleteTurnoCaja(t.id)} style={{ background: "none", border: "none", color: "#D64545" }}>
-                    <Trash2 size={13} />
-                  </button>
+                  <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                    <span className="mono" style={{ fontSize: 13.5, fontWeight: 700, color: diferenciaTotal >= 0 ? "#34D399" : "#D64545" }}>
+                      {diferenciaTotal >= 0 ? "+" : ""}{money(diferenciaTotal)}
+                    </span>
+                    <button onClick={() => deleteTurnoCaja(t.id)} style={{ background: "none", border: "none", color: "#D64545" }}>
+                      <Trash2 size={13} />
+                    </button>
+                  </div>
                 </div>
-                <div style={{ display: "flex", gap: 16, marginTop: 6, flexWrap: "wrap" }}>
-                  <div>
-                    <div style={{ fontSize: 10.5, color: "#A99C8C", fontWeight: 600 }}>INICIAL</div>
-                    <div className="mono" style={{ fontSize: 13.5, fontWeight: 600 }}>{money(t.montoInicial)}</div>
-                  </div>
-                  <div>
-                    <div style={{ fontSize: 10.5, color: "#A99C8C", fontWeight: 600 }}>FINAL</div>
-                    <div className="mono" style={{ fontSize: 13.5, fontWeight: 600 }}>{money(t.montoFinal)}</div>
-                  </div>
-                  <div>
-                    <div style={{ fontSize: 10.5, color: "#A99C8C", fontWeight: 600 }}>DIFERENCIA</div>
-                    <div className="mono" style={{ fontSize: 13.5, fontWeight: 700, color: diferencia >= 0 ? "#34D399" : "#D64545" }}>
-                      {diferencia >= 0 ? "+" : ""}{money(diferencia)}
-                    </div>
-                  </div>
+                <div style={{ display: "flex", flexDirection: "column", gap: 4, marginTop: 8 }}>
+                  {t.cuentas.map((c) => {
+                    const diferencia = Number(c.montoFinal) - Number(c.montoInicial);
+                    return (
+                      <div key={c.cuenta} style={{ display: "flex", justifyContent: "space-between", fontSize: 12.5 }}>
+                        <span style={{ color: "#C9BFB2" }}>{c.cuenta}</span>
+                        <span className="mono">
+                          {money(c.montoInicial)} → {money(c.montoFinal)}{" "}
+                          <span style={{ color: diferencia >= 0 ? "#34D399" : "#D64545", fontWeight: 700 }}>
+                            ({diferencia >= 0 ? "+" : ""}{money(diferencia)})
+                          </span>
+                        </span>
+                      </div>
+                    );
+                  })}
                 </div>
                 {(t.notaApertura || t.notaCierre) && (
                   <div style={{ fontSize: 11.5, color: "#A99C8C", marginTop: 6 }}>
