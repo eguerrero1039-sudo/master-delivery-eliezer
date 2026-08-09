@@ -69,6 +69,7 @@ const seedData = {
   deudores: [],
   movimientosDeuda: [],
   turnosCaja: [],
+  gastosCaja: [],
   logs: [],
 };
 
@@ -121,6 +122,7 @@ function normalizeData(parsed) {
     turnosCaja: (Array.isArray(parsed.turnosCaja) ? parsed.turnosCaja : []).map((t) =>
       Array.isArray(t.cuentas) ? t : { ...t, cuentas: [{ cuenta: "Efectivo", montoInicial: t.montoInicial ?? 0, montoFinal: t.montoFinal ?? null }] }
     ),
+    gastosCaja: Array.isArray(parsed.gastosCaja) ? parsed.gastosCaja : [],
     logs: Array.isArray(parsed.logs) ? parsed.logs : [],
   };
 }
@@ -476,7 +478,7 @@ const errStyle = {
 };
 
 function Dashboard({ data, setData, tab, setTab, saving, error, setError, session, onLogout }) {
-  const { repartidores, comprobantes, gastos, entregas, beneficiarios, fondos, deudores, movimientosDeuda, turnosCaja, logs } = data;
+  const { repartidores, comprobantes, gastos, entregas, beneficiarios, fondos, deudores, movimientosDeuda, turnosCaja, gastosCaja, logs } = data;
   const [showForm, setShowForm] = useState(false);
   const [dupWarning, setDupWarning] = useState(null);
   const [editingComprobanteId, setEditingComprobanteId] = useState(null);
@@ -709,6 +711,23 @@ function Dashboard({ data, setData, tab, setTab, saving, error, setError, sessio
       .reduce((s, c) => s + Number(c.monto), 0);
   }
 
+  function calcularGastosCuenta(cuentaNombre, turnoId) {
+    return gastosCaja
+      .filter((g) => coincideBanco(g.cuenta, cuentaNombre) && g.turnoId === turnoId)
+      .reduce((s, g) => s + Number(g.monto), 0);
+  }
+
+  function addGastoCaja(turnoId, cuenta, monto, concepto, fecha) {
+    const nuevo = { id: "gc" + Date.now(), turnoId, cuenta, monto: Number(monto), concepto: concepto || "", fecha: fecha || new Date().toISOString().split("T")[0] };
+    updateData({ gastosCaja: [nuevo, ...gastosCaja] });
+    registrarLog("Registró gasto de caja", `${cuenta}: ${money(monto)}${concepto ? " · " + concepto : ""}`);
+  }
+
+  function deleteGastoCaja(id) {
+    updateData({ gastosCaja: gastosCaja.filter((g) => g.id !== id) });
+    registrarLog("Eliminó gasto de caja", id);
+  }
+
   function cerrarCaja(id, montosFinales, nota, fecha) {
     // montosFinales: { "Efectivo": 480, "Banco Popular": 1200 }
     const ahora = new Date().toISOString();
@@ -720,6 +739,7 @@ function Dashboard({ data, setData, tab, setTab, saving, error, setError, sessio
               cuentas: t.cuentas.map((c) => ({
                 ...c,
                 ingresos: calcularIngresosCuenta(c.cuenta, t.id),
+                gastos: calcularGastosCuenta(c.cuenta, t.id),
                 montoFinal: Number(montosFinales[c.cuenta] || 0),
               })),
               notaCierre: nota || "",
@@ -999,10 +1019,13 @@ function Dashboard({ data, setData, tab, setTab, saving, error, setError, sessio
           <Caja
             turnosCaja={turnosCaja}
             comprobantes={comprobantes}
+            gastosCaja={gastosCaja}
             abrirCaja={abrirCaja}
             cerrarCaja={cerrarCaja}
             deleteTurnoCaja={deleteTurnoCaja}
             agregarCuentaATurno={agregarCuentaATurno}
+            addGastoCaja={addGastoCaja}
+            deleteGastoCaja={deleteGastoCaja}
           />
         )}
 
@@ -2703,7 +2726,7 @@ function Deudores({ porDeudor, movimientosDeuda, addDeudor, updateDeudor, delete
   );
 }
 
-function Caja({ turnosCaja, comprobantes, abrirCaja, cerrarCaja, deleteTurnoCaja, agregarCuentaATurno }) {
+function Caja({ turnosCaja, comprobantes, gastosCaja, abrirCaja, cerrarCaja, deleteTurnoCaja, agregarCuentaATurno, addGastoCaja, deleteGastoCaja }) {
   const OPCIONES_CUENTA = ["Efectivo", ...BANCOS_RD];
 
   const [filas, setFilas] = useState([{ cuenta: "Efectivo", monto: "" }]);
@@ -2713,6 +2736,8 @@ function Caja({ turnosCaja, comprobantes, abrirCaja, cerrarCaja, deleteTurnoCaja
   const [cierreForm, setCierreForm] = useState({});
   const [nuevaCuenta, setNuevaCuenta] = useState("");
   const [nuevoMontoInicial, setNuevoMontoInicial] = useState("");
+  const [gastoAbiertoPara, setGastoAbiertoPara] = useState(null);
+  const [gastoForm, setGastoForm] = useState({ monto: "", concepto: "" });
   const [notaCierre, setNotaCierre] = useState("");
   const [fechaCierre, setFechaCierre] = useState(new Date().toISOString().split("T")[0]);
 
@@ -2727,6 +2752,14 @@ function Caja({ turnosCaja, comprobantes, abrirCaja, cerrarCaja, deleteTurnoCaja
     return comprobantes
       .filter((c) => coincideBanco(c.banco, cuentaNombre) && !c.duplicado && c.turnoId === turnoId)
       .reduce((s, c) => s + Number(c.monto), 0);
+  }
+
+  function gastosDeCuenta(cuentaNombre, turnoId) {
+    return gastosCaja.filter((g) => coincideBanco(g.cuenta, cuentaNombre) && g.turnoId === turnoId);
+  }
+
+  function totalGastosDeCuenta(cuentaNombre, turnoId) {
+    return gastosDeCuenta(cuentaNombre, turnoId).reduce((s, g) => s + Number(g.monto), 0);
   }
 
   function actualizarFila(i, campo, valor) {
@@ -2831,7 +2864,9 @@ function Caja({ turnosCaja, comprobantes, abrirCaja, cerrarCaja, deleteTurnoCaja
           <div style={{ display: "flex", flexDirection: "column", gap: 8, marginBottom: 14 }}>
             {turnoAbierto.cuentas.map((c) => {
               const ingresos = ingresosDesde(c.cuenta, turnoAbierto.id);
-              const esperado = Number(c.montoInicial) + ingresos;
+              const gastosLista = gastosDeCuenta(c.cuenta, turnoAbierto.id);
+              const totalGastos = totalGastosDeCuenta(c.cuenta, turnoAbierto.id);
+              const esperado = Number(c.montoInicial) + ingresos - totalGastos;
               return (
                 <div key={c.cuenta} style={{ background: "rgba(255,255,255,0.04)", borderRadius: 8, padding: "10px 12px" }}>
                   <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
@@ -2839,8 +2874,64 @@ function Caja({ turnosCaja, comprobantes, abrirCaja, cerrarCaja, deleteTurnoCaja
                     <span className="mono" style={{ fontSize: 14, fontWeight: 700, color: "#F97316" }}>Esperado: {money(esperado)}</span>
                   </div>
                   <div style={{ fontSize: 11.5, color: "#A99C8C", marginTop: 3 }}>
-                    Inicial {money(c.montoInicial)} {ingresos > 0 ? `+ ingresos registrados ${money(ingresos)}` : "· sin ingresos registrados todavía"}
+                    Inicial {money(c.montoInicial)}
+                    {ingresos > 0 ? ` + ingresos ${money(ingresos)}` : ""}
+                    {totalGastos > 0 ? ` − gastos ${money(totalGastos)}` : ""}
+                    {ingresos === 0 && totalGastos === 0 ? " · sin movimientos todavía" : ""}
                   </div>
+
+                  <button
+                    onClick={() => setGastoAbiertoPara(gastoAbiertoPara === c.cuenta ? null : c.cuenta)}
+                    style={{ fontSize: 11.5, fontWeight: 700, color: "#F87171", background: "none", border: "none", padding: "8px 0 0", cursor: "pointer" }}
+                  >
+                    {gastoAbiertoPara === c.cuenta ? "Cerrar" : "+ Registrar gasto de esta cuenta"}
+                  </button>
+
+                  {gastoAbiertoPara === c.cuenta && (
+                    <div style={{ marginTop: 8, borderTop: "1px solid rgba(255,255,255,0.08)", paddingTop: 10 }}>
+                      <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 8 }}>
+                        <input
+                          type="number"
+                          step="0.01"
+                          placeholder="Monto del gasto"
+                          value={gastoForm.monto}
+                          onChange={(e) => setGastoForm({ ...gastoForm, monto: e.target.value })}
+                          style={{ ...inputStyle, flex: "1 1 120px" }}
+                        />
+                        <input
+                          type="text"
+                          placeholder="Concepto (ej. pago a proveedor)"
+                          value={gastoForm.concepto}
+                          onChange={(e) => setGastoForm({ ...gastoForm, concepto: e.target.value })}
+                          style={{ ...inputStyle, flex: "1 1 160px" }}
+                        />
+                        <button
+                          onClick={() => {
+                            if (!gastoForm.monto) return;
+                            addGastoCaja(turnoAbierto.id, c.cuenta, gastoForm.monto, gastoForm.concepto);
+                            setGastoForm({ monto: "", concepto: "" });
+                          }}
+                          style={{ background: "#F87171", color: "#1C140E", border: "none", borderRadius: 8, padding: "9px 12px", fontWeight: 700, fontSize: 12.5 }}
+                        >
+                          Registrar gasto
+                        </button>
+                      </div>
+                      {gastosLista.length === 0 && <div style={{ fontSize: 11.5, color: "#A99C8C" }}>Sin gastos registrados en esta cuenta todavía.</div>}
+                      <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                        {gastosLista.map((g) => (
+                          <div key={g.id} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 12, background: "rgba(255,255,255,0.03)", borderRadius: 6, padding: "6px 10px" }}>
+                            <span>
+                              <span className="mono" style={{ fontWeight: 700, color: "#F87171" }}>{money(g.monto)}</span>
+                              {g.concepto ? ` · ${g.concepto}` : ""} · {g.fecha}
+                            </span>
+                            <button onClick={() => deleteGastoCaja(g.id)} style={{ background: "none", border: "none", color: "#D64545" }}>
+                              <Trash2 size={12} />
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
                 </div>
               );
             })}
@@ -2942,7 +3033,7 @@ function Caja({ turnosCaja, comprobantes, abrirCaja, cerrarCaja, deleteTurnoCaja
         )}
         <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
           {cerrados.map((t) => {
-            const diferenciaTotal = t.cuentas.reduce((s, c) => s + (Number(c.montoFinal) - Number(c.montoInicial) - Number(c.ingresos || 0)), 0);
+            const diferenciaTotal = t.cuentas.reduce((s, c) => s + (Number(c.montoFinal) - Number(c.montoInicial) - Number(c.ingresos || 0) + Number(c.gastos || 0)), 0);
             return (
               <div key={t.id} style={{ background: "rgba(255,255,255,0.03)", borderRadius: 8, padding: "10px 12px" }}>
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
@@ -2960,13 +3051,13 @@ function Caja({ turnosCaja, comprobantes, abrirCaja, cerrarCaja, deleteTurnoCaja
                 </div>
                 <div style={{ display: "flex", flexDirection: "column", gap: 4, marginTop: 8 }}>
                   {t.cuentas.map((c) => {
-                    const esperado = Number(c.montoInicial) + Number(c.ingresos || 0);
+                    const esperado = Number(c.montoInicial) + Number(c.ingresos || 0) - Number(c.gastos || 0);
                     const diferencia = Number(c.montoFinal) - esperado;
                     return (
                       <div key={c.cuenta} style={{ display: "flex", justifyContent: "space-between", fontSize: 12.5, flexWrap: "wrap", gap: 4 }}>
                         <span style={{ color: "#C9BFB2" }}>{c.cuenta}</span>
                         <span className="mono">
-                          Inicial {money(c.montoInicial)} + Ingresos {money(c.ingresos || 0)} = Esperado {money(esperado)} → Final {money(c.montoFinal)}{" "}
+                          Inicial {money(c.montoInicial)} + Ingresos {money(c.ingresos || 0)} − Gastos {money(c.gastos || 0)} = Esperado {money(esperado)} → Final {money(c.montoFinal)}{" "}
                           <span style={{ color: diferencia >= 0 ? "#34D399" : "#D64545", fontWeight: 700 }}>
                             ({diferencia >= 0 ? "+" : ""}{money(diferencia)})
                           </span>
