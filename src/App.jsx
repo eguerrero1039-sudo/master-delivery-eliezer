@@ -1,21 +1,146 @@
 import { useState, useMemo, useEffect } from "react";
 import { AlertTriangle, Plus, Receipt, Users, User, Lock, Wallet, TrendingUp, X, ChevronRight, ChevronLeft, Trash2, Pencil, Loader2, Search, Shield, ArrowLeft, Calendar, Clock, UserCheck, Building2, Phone, History, Banknote, CreditCard, PiggyBank, Bell, Activity, Landmark } from "lucide-react";
-import { doc, getDoc, setDoc } from "firebase/firestore";
+import { doc, getDoc, setDoc, collection, getDocs, writeBatch } from "firebase/firestore";
 import { db } from "./firebase";
 
 // ID de este negocio en la nube. Cambia este valor por cada cliente distinto
 // para que cada empresa tenga sus datos completamente separados (ver README).
 const EMPRESA_ID = "master-delivery-eliezer";
 
+// ── Estructura de datos en la nube ─────────────────────────────────────────
+// empresas/{EMPRESA_ID}               → datos generales (usuarios, repartidores, caja, logs…)
+// empresas/{EMPRESA_ID}/dias/{AAAA-MM-DD} → comprobantes de ese día  { items: [...] }
+// empresas/{EMPRESA_ID}/referencias/{r_ref} → una por número de referencia (solo se puede CREAR,
+//                                      nunca modificar: así una referencia repetida es rechazada
+//                                      por la propia base de datos).
+// Los comprobantes ya no viven en el documento principal porque Firestore limita cada documento a 1 MB.
+const empresaRef = () => doc(db, "empresas", EMPRESA_ID);
+const diasCol = () => collection(db, "empresas", EMPRESA_ID, "dias");
+const refsCol = () => collection(db, "empresas", EMPRESA_ID, "referencias");
+
+const refKey = (r) => {
+  const n = (r || "").trim().toLowerCase();
+  return n ? "r_" + encodeURIComponent(n) : null;
+};
+const diaKey = (f) => (/^\d{4}-\d{2}-\d{2}/.test(f || "") ? f.slice(0, 10) : "sin-fecha");
+const limpio = (x) => JSON.parse(JSON.stringify(x));
+
+function agruparPorDia(comprobantes) {
+  const m = new Map();
+  for (const c of comprobantes) {
+    const k = diaKey(c.fecha);
+    if (!m.has(k)) m.set(k, []);
+    m.get(k).push(c);
+  }
+  return m;
+}
+// Agrupa por número de referencia. "dueños" indica qué comprobante ya es dueño de cada referencia
+// en la nube, para que nunca cambie de dueño por accidente.
+function refsDe(comprobantes, dueños) {
+  const grupos = new Map();
+  for (const c of comprobantes) {
+    const k = refKey(c.referencia);
+    if (!k) continue;
+    if (!grupos.has(k)) grupos.set(k, []);
+    grupos.get(k).push(c);
+  }
+  const refs = new Map();
+  for (const [k, g] of grupos) {
+    const dueño = dueños && dueños.get(k);
+    refs.set(k, ((dueño && g.find((x) => x.id === dueño)) || g[0]).id);
+  }
+  return { refs, grupos };
+}
+
+// Lo que ya está guardado en la nube (para guardar solo las diferencias)
+let persisted = { dias: new Map(), refs: new Map(), claves: new Map() };
+function marcarGuardado(comprobantes) {
+  const dias = new Map();
+  for (const [k, items] of agruparPorDia(comprobantes)) dias.set(k, JSON.stringify(limpio(items)));
+  persisted = {
+    dias,
+    refs: refsDe(comprobantes).refs,
+    claves: new Map(comprobantes.map((c) => [c.id, refKey(c.referencia)])),
+  };
+}
+
+async function commitEnLotes(ops, onProgreso) {
+  for (let i = 0; i < ops.length; i += 400) {
+    if (onProgreso) onProgreso(i, ops.length);
+    const batch = writeBatch(db);
+    for (const op of ops.slice(i, i + 400)) {
+      if (op.tipo === "set") batch.set(op.ref, op.data);
+      else batch.delete(op.ref);
+    }
+    await batch.commit();
+  }
+  if (onProgreso) onProgreso(ops.length, ops.length);
+}
+
+// Devuelve { main, comprobantes } o { main, necesitaMigracion: true } si los comprobantes
+// siguen en el documento viejo.
 async function cloudLoad() {
-  const ref = doc(db, "empresas", EMPRESA_ID);
-  const snap = await getDoc(ref);
-  return snap.exists() ? snap.data() : null;
+  const snap = await getDoc(empresaRef());
+  if (!snap.exists()) return null;
+  const main = snap.data();
+  const viejos = Array.isArray(main.comprobantes) ? main.comprobantes : [];
+  if (!main.comprobantesMigrados && viejos.length > 0) return { main, necesitaMigracion: true };
+  const ds = await getDocs(diasCol());
+  const dias = ds.docs
+    .map((d) => [d.id, Array.isArray(d.data().items) ? d.data().items : []])
+    .sort((a, b) => b[0].localeCompare(a[0]));
+  const comprobantes = dias.flatMap(([, items]) => items);
+  const { comprobantes: _ignorado, ...resto } = main;
+  return { main: { ...resto, comprobantes } };
 }
 
 async function cloudSave(data) {
-  const ref = doc(db, "empresas", EMPRESA_ID);
-  await setDoc(ref, JSON.parse(JSON.stringify(data)));
+  const { comprobantes, ...resto } = data;
+  const dias = agruparPorDia(comprobantes);
+  const { refs, grupos } = refsDe(comprobantes, persisted.refs);
+
+  // 0) Rechazar, antes de escribir nada, cualquier referencia repetida que no existiera ya antes
+  for (const [k, g] of grupos) {
+    if (g.length < 2) continue;
+    const dueño = refs.get(k);
+    for (const c of g) {
+      if (c.id !== dueño && persisted.claves.get(c.id) !== k) {
+        throw Object.assign(new Error("Referencia repetida: " + (c.referencia || "").trim()), { code: "permission-denied" });
+      }
+    }
+  }
+
+  // 1) Liberar referencias que ya no existen o cambiaron de comprobante
+  const borrarRefs = [...persisted.refs].filter(([k, id]) => refs.get(k) !== id).map(([k]) => k);
+  const borrarDias = [...persisted.dias.keys()].filter((d) => !dias.has(d));
+  const ops1 = [
+    ...borrarRefs.map((k) => ({ tipo: "del", ref: doc(refsCol(), k) })),
+    ...borrarDias.map((d) => ({ tipo: "del", ref: doc(diasCol(), d) })),
+  ];
+  if (ops1.length) {
+    await commitEnLotes(ops1);
+    borrarRefs.forEach((k) => persisted.refs.delete(k));
+    borrarDias.forEach((d) => persisted.dias.delete(d));
+  }
+
+  // 2) Crear referencias nuevas (la base de datos rechaza las repetidas) y guardar los días cambiados
+  const crearRefs = [...refs].filter(([k, id]) => persisted.refs.get(k) !== id);
+  const cambiaDias = [...dias]
+    .map(([d, items]) => [d, JSON.stringify(limpio(items))])
+    .filter(([d, str]) => persisted.dias.get(d) !== str);
+  const ops2 = [
+    ...crearRefs.map(([k, id]) => ({ tipo: "set", ref: doc(refsCol(), k), data: { cid: id } })),
+    ...cambiaDias.map(([d, str]) => ({ tipo: "set", ref: doc(diasCol(), d), data: { items: JSON.parse(str) } })),
+  ];
+  if (ops2.length) {
+    await commitEnLotes(ops2);
+    crearRefs.forEach(([k, id]) => persisted.refs.set(k, id));
+    cambiaDias.forEach(([d, str]) => persisted.dias.set(d, str));
+  }
+  persisted.claves = new Map(comprobantes.map((c) => [c.id, refKey(c.referencia)]));
+
+  // 3) Datos generales (pequeños)
+  await setDoc(empresaRef(), { ...limpio(resto), comprobantesMigrados: true });
 }
 
 const money = (n) =>
@@ -167,35 +292,60 @@ export default function App() {
   const [error, setError] = useState(null);
   const [session, setSession] = useState(null); // { role: 'admin' } o { role: 'repartidor', repartidorId }
 
+  const [pendiente, setPendiente] = useState(null); // documento viejo que aún hay que migrar
+
+  async function cargar() {
+    setLoading(true);
+    try {
+      const r = await cloudLoad();
+      if (!r) {
+        marcarGuardado(seedData.comprobantes);
+        setPendiente(null);
+        setData(seedData);
+      } else if (r.necesitaMigracion) {
+        setPendiente(r.main);
+        setData(normalizeData(r.main));
+      } else {
+        const norm = normalizeData(r.main);
+        marcarGuardado(norm.comprobantes);
+        setPendiente(null);
+        setData(norm);
+      }
+    } catch (e) {
+      setPendiente(null);
+      setData(seedData);
+      setError("No se pudieron cargar los datos (" + (e?.code || e?.message || "error") + "). Recarga la página.");
+    } finally {
+      setLoading(false);
+    }
+  }
+
   // Cargar datos guardados al iniciar
   useEffect(() => {
-    (async () => {
-      try {
-        const parsed = await cloudLoad();
-        setData(parsed ? normalizeData(parsed) : seedData);
-      } catch {
-        setData(seedData);
-      } finally {
-        setLoading(false);
-      }
-    })();
+    cargar();
   }, []);
 
-  // Guardar cada vez que cambian los datos
+  // Guardar cada vez que cambian los datos (no mientras falte migrar el documento viejo)
   useEffect(() => {
-    if (!data || loading) return;
+    if (!data || loading || pendiente) return;
     setSaving(true);
     const t = setTimeout(async () => {
       try {
         await cloudSave(data);
+        setError(null);
       } catch (e) {
-        setError("No se pudo guardar. Verifica tu conexión.");
+        const code = e?.code || e?.message || "error";
+        setError(
+          code === "permission-denied"
+            ? "No se pudo guardar: esa referencia ya está registrada (quizás por otra persona) o falta permiso. Recarga la página (Ctrl+F5) e inténtalo de nuevo."
+            : "No se pudo guardar (" + code + "). Verifica tu conexión."
+        );
       } finally {
         setSaving(false);
       }
     }, 400);
     return () => clearTimeout(t);
-  }, [data, loading]);
+  }, [data, loading, pendiente]);
 
   if (loading) {
     return (
@@ -214,6 +364,21 @@ export default function App() {
     return <AuthScreen data={data} setData={setData} onLogin={setSession} />;
   }
 
+  if (pendiente) {
+    if (session.rol !== "Administrador") {
+      return (
+        <div style={{ minHeight: "100vh", display: "flex", alignItems: "center", justifyContent: "center", background: "#0D0A08", color: "#EDE3D6", fontFamily: "'Inter', sans-serif", padding: 20, textAlign: "center" }}>
+          <div>
+            <div style={{ fontSize: 18, fontWeight: 700, marginBottom: 8 }}>Sistema en actualización</div>
+            <div style={{ color: "#A99C8C", fontSize: 14 }}>El administrador está terminando una actualización. Intenta de nuevo en unos minutos.</div>
+            <button onClick={() => setSession(null)} style={{ marginTop: 16, padding: "10px 18px", borderRadius: 10, border: "1px solid #3a2a1c", background: "transparent", color: "#EDE3D6" }}>Salir</button>
+          </div>
+        </div>
+      );
+    }
+    return <Migracion viejo={pendiente} onTerminar={() => { setSession(null); cargar(); }} />;
+  }
+
   return (
     <Dashboard
       data={data}
@@ -226,6 +391,114 @@ export default function App() {
       session={session}
       onLogout={() => setSession(null)}
     />
+  );
+}
+
+function Migracion({ viejo, onTerminar }) {
+  const comps = Array.isArray(viejo.comprobantes) ? viejo.comprobantes : [];
+  const [respaldado, setRespaldado] = useState(false);
+  const [copiado, setCopiado] = useState(false);
+  const [verif, setVerif] = useState(null); // { ok, enNube, esperados, refsEnNube, refsEsperadas }
+  const [trabajando, setTrabajando] = useState("");
+  const [err, setErr] = useState("");
+
+  const card = { background: "rgba(20,14,10,0.95)", border: "1px solid rgba(249,115,22,0.25)", borderRadius: 18, padding: 22, marginBottom: 14 };
+  const btn = (on) => ({ padding: "12px 18px", borderRadius: 12, border: "none", fontWeight: 700, fontSize: 14, color: "#fff", background: on ? "linear-gradient(135deg,#FB923C,#EA580C)" : "#3a2a1c", opacity: on ? 1 : 0.55, cursor: on ? "pointer" : "not-allowed" });
+
+  function descargarRespaldo() {
+    const blob = new Blob([JSON.stringify(viejo, null, 2)], { type: "application/json" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = "respaldo-master-delivery-" + new Date().toISOString().slice(0, 10) + ".json";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setRespaldado(true);
+  }
+
+  async function copiar() {
+    setErr("");
+    try {
+      setTrabajando("Copiando…");
+      const rs = await getDocs(refsCol());
+      const existentes = new Set(rs.docs.map((d) => d.id));
+      const ops = [];
+      for (const [d, items] of agruparPorDia(comps)) ops.push({ tipo: "set", ref: doc(diasCol(), d), data: { items: limpio(items) } });
+      for (const [k, id] of refsDe(comps).refs) if (!existentes.has(k)) ops.push({ tipo: "set", ref: doc(refsCol(), k), data: { cid: id } });
+      await commitEnLotes(ops, (hecho, total) => setTrabajando("Copiando… " + hecho + " de " + total));
+      setCopiado(true);
+      await verificar();
+    } catch (e) {
+      setErr("Error al copiar (" + (e?.code || e?.message) + "). No se tocó el documento original. Puedes volver a pulsar el botón.");
+    } finally {
+      setTrabajando("");
+    }
+  }
+
+  async function verificar() {
+    setTrabajando("Verificando…");
+    const ds = await getDocs(diasCol());
+    const ids = new Set(ds.docs.flatMap((d) => (Array.isArray(d.data().items) ? d.data().items : []).map((c) => c.id)));
+    const rs = await getDocs(refsCol());
+    const refsEsperadas = refsDe(comps).refs.size;
+    const faltan = comps.filter((c) => !ids.has(c.id)).length;
+    setVerif({ ok: faltan === 0 && rs.size >= refsEsperadas, enNube: ids.size, esperados: comps.length, refsEnNube: rs.size, refsEsperadas });
+  }
+
+  async function finalizar() {
+    setErr("");
+    try {
+      setTrabajando("Finalizando…");
+      const { comprobantes: _x, ...resto } = viejo;
+      await setDoc(empresaRef(), { ...limpio(resto), comprobantesMigrados: true });
+      onTerminar();
+    } catch (e) {
+      setErr("No se pudo finalizar (" + (e?.code || e?.message) + "). Tus datos siguen intactos.");
+    } finally {
+      setTrabajando("");
+    }
+  }
+
+  return (
+    <div style={{ minHeight: "100vh", background: "#0D0A08", color: "#EDE3D6", fontFamily: "'Inter', sans-serif", padding: 20 }}>
+      <div style={{ maxWidth: 560, margin: "0 auto" }}>
+        <h2 style={{ fontFamily: "'Oswald', sans-serif", textTransform: "uppercase", margin: "10px 0 6px" }}>Actualización del sistema</h2>
+        <p style={{ color: "#A99C8C", fontSize: 14, marginTop: 0 }}>
+          La base de datos se llenó ({comps.length} comprobantes) y ya no puede guardar. Vamos a pasar los comprobantes a una estructura sin límite. Es de una sola vez y no se borra nada hasta que tú confirmes.
+        </p>
+
+        <div style={card}>
+          <b>Paso 1 — Respaldo</b>
+          <p style={{ color: "#A99C8C", fontSize: 13 }}>Descarga una copia completa y guárdala en un lugar seguro (por ejemplo, tu correo o Google Drive).</p>
+          <button style={btn(true)} onClick={descargarRespaldo}>{respaldado ? "Descargar otra vez" : "Descargar respaldo"}</button>
+          {respaldado && <div style={{ color: "#86EFAC", fontSize: 13, marginTop: 8 }}>✓ Respaldo descargado. Revisa que el archivo esté en tu computadora.</div>}
+        </div>
+
+        <div style={card}>
+          <b>Paso 2 — Copiar a la estructura nueva</b>
+          <p style={{ color: "#A99C8C", fontSize: 13 }}>Copia los {comps.length} comprobantes. El documento original no se modifica.</p>
+          <button style={btn(respaldado && !trabajando)} disabled={!respaldado || !!trabajando} onClick={copiar}>{copiado ? "Copiar de nuevo" : "Copiar comprobantes"}</button>
+        </div>
+
+        <div style={card}>
+          <b>Paso 3 — Verificar y finalizar</b>
+          {verif ? (
+            <div style={{ fontSize: 13.5, marginTop: 8 }}>
+              <div style={{ color: verif.ok ? "#86EFAC" : "#FCA5A5" }}>
+                {verif.ok ? "✓ Todo coincide." : "✗ Hay diferencias, no finalices."} Comprobantes: {verif.enNube} de {verif.esperados}. Referencias protegidas: {verif.refsEnNube} de {verif.refsEsperadas}.
+              </div>
+              <button style={{ ...btn(verif.ok && !trabajando), marginTop: 12 }} disabled={!verif.ok || !!trabajando} onClick={finalizar}>Finalizar actualización</button>
+              <p style={{ color: "#A99C8C", fontSize: 12, marginTop: 8 }}>Al finalizar, el sistema vuelve a abrirse y ya podrás guardar comprobantes.</p>
+            </div>
+          ) : (
+            <p style={{ color: "#A99C8C", fontSize: 13 }}>Disponible cuando termine el paso 2.</p>
+          )}
+        </div>
+
+        {trabajando && <div style={{ color: "#FDBA74", fontSize: 14 }}>{trabajando}</div>}
+        {err && <div style={{ color: "#FCA5A5", fontSize: 14, marginTop: 8 }}>{err}</div>}
+      </div>
+    </div>
   );
 }
 
@@ -293,7 +566,61 @@ function AuthScreen({ data, setData, onLogin }) {
         @keyframes authFade { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: translateY(0); } }
         .pin-input:focus, .auth-select:focus { outline: none; border-color: #F97316 !important; box-shadow: 0 0 0 3px rgba(249,115,22,0.18); }
         .auth-btn-primary:hover { filter: brightness(1.08); }
+        .scene { position:absolute; inset:0; pointer-events:none; z-index:0; overflow:hidden; }
+        .scene-city { position:absolute; left:0; bottom:92px; width:200%; height:150px; opacity:.55; animation: cityMove 70s linear infinite; }
+        .scene-road { position:absolute; left:0; right:0; bottom:0; height:92px; background:linear-gradient(#17110c,#0d0907); border-top:2px solid rgba(249,115,22,.35); }
+        .scene-dash { position:absolute; left:0; top:44px; width:200%; height:4px; background:repeating-linear-gradient(90deg, rgba(249,115,22,.55) 0 46px, transparent 46px 96px); animation: dashMove 1.6s linear infinite; }
+        .scene-bike { position:absolute; bottom:46px; left:0; width:120px; animation: bikeRide 14s linear infinite; }
+        .scene-bike svg { animation: bikeBounce .45s ease-in-out infinite; }
+        .scene-pin { position:absolute; animation: pinFloat 5s ease-in-out infinite; opacity:.5; }
+        .scene-star { position:absolute; width:2px; height:2px; background:#fff; border-radius:50%; animation: twinkle 3s ease-in-out infinite; }
+        .scene-wheel { transform-box: fill-box; transform-origin:center; animation: wheelSpin .5s linear infinite; }
+        @keyframes cityMove { from { transform: translateX(0); } to { transform: translateX(-50%); } }
+        @keyframes dashMove { from { transform: translateX(0); } to { transform: translateX(-96px); } }
+        @keyframes bikeRide { from { transform: translateX(-160px); } to { transform: translateX(calc(100vw + 40px)); } }
+        @keyframes bikeBounce { 0%,100% { transform: translateY(0); } 50% { transform: translateY(-3px); } }
+        @keyframes pinFloat { 0%,100% { transform: translateY(0); } 50% { transform: translateY(-12px); } }
+        @keyframes twinkle { 0%,100% { opacity:.15; } 50% { opacity:.9; } }
+        @keyframes wheelSpin { to { transform: rotate(360deg); } }
+        @media (prefers-reduced-motion: reduce) { .scene * { animation: none !important; } }
       `}</style>
+
+      <div className="scene" aria-hidden="true">
+        {[[8,12],[18,30],[30,8],[44,22],[58,10],[70,28],[82,14],[92,24],[12,44],[64,40],[88,46]].map(([l,t],i)=>(
+          <span key={i} className="scene-star" style={{ left: l+"%", top: t+"%", animationDelay: (i*0.35)+"s" }} />
+        ))}
+        <svg className="scene-city" viewBox="0 0 1200 150" preserveAspectRatio="none">
+          <g fill="#241911">
+            {[0,100,200,300,400,500,600,700,800,900,1000,1100].map((x,i)=>(
+              <g key={i}>
+                <rect x={x+6} y={150-[70,110,60,95,120,75,100,65,115,85,70,105][i]} width="38" height={[70,110,60,95,120,75,100,65,115,85,70,105][i]} />
+                <rect x={x+50} y={150-[95,60,105,70,80,115,60,100,75,110,90,65][i]} width="34" height={[95,60,105,70,80,115,60,100,75,110,90,65][i]} />
+              </g>
+            ))}
+          </g>
+          <g fill="#F97316" opacity=".55">
+            {[24,66,130,172,236,278,340,382,448,500,560,620,684,742,810,866,930,990,1050,1120].map((x,i)=>(
+              <rect key={i} x={x} y={40+((i*29)%90)} width="5" height="6" />
+            ))}
+          </g>
+        </svg>
+        <svg className="scene-pin" style={{ left:"12%", top:"26%" }} width="26" height="34" viewBox="0 0 24 32"><path d="M12 0C5.4 0 0 5.2 0 11.6 0 20 12 32 12 32s12-12 12-20.4C24 5.2 18.6 0 12 0z" fill="#F97316"/><circle cx="12" cy="11.5" r="4.5" fill="#1A130D"/></svg>
+        <svg className="scene-pin" style={{ right:"10%", top:"18%", animationDelay:"1.4s" }} width="22" height="30" viewBox="0 0 24 32"><path d="M12 0C5.4 0 0 5.2 0 11.6 0 20 12 32 12 32s12-12 12-20.4C24 5.2 18.6 0 12 0z" fill="#FB923C"/><circle cx="12" cy="11.5" r="4.5" fill="#1A130D"/></svg>
+        <div className="scene-road"><div className="scene-dash" /></div>
+        <div className="scene-bike">
+          <svg viewBox="0 0 120 72" width="120" height="72">
+            <rect x="6" y="8" width="30" height="26" rx="3" fill="#F97316" />
+            <rect x="6" y="8" width="30" height="6" rx="3" fill="#FB923C" />
+            <path d="M40 40h30l10-12h14l8 14" stroke="#EDE3D6" strokeWidth="5" fill="none" strokeLinecap="round" strokeLinejoin="round" />
+            <circle cx="56" cy="22" r="7" fill="#EDE3D6" />
+            <path d="M56 29l6 12" stroke="#EDE3D6" strokeWidth="6" strokeLinecap="round" />
+            <path d="M100 42l-4 8" stroke="#EDE3D6" strokeWidth="4" strokeLinecap="round" />
+            <circle className="scene-wheel" cx="30" cy="56" r="11" fill="none" stroke="#EDE3D6" strokeWidth="4" strokeDasharray="14 6" />
+            <circle className="scene-wheel" cx="98" cy="56" r="11" fill="none" stroke="#EDE3D6" strokeWidth="4" strokeDasharray="14 6" />
+            <rect x="108" y="34" width="8" height="5" rx="2" fill="#FDE68A" />
+          </svg>
+        </div>
+      </div>
 
       <div className="auth-fade" style={{ width: "100%", maxWidth: 400, position: "relative", zIndex: 1 }}>
         <div style={{ textAlign: "center", marginBottom: 22 }}>
@@ -345,7 +672,7 @@ function AuthScreen({ data, setData, onLogin }) {
             </div>
           )}
         </div>
-        <div style={{ textAlign: "center", marginTop: 18, fontSize: 11, color: "#6B6055", letterSpacing: 0.5 }}>
+        <div style={{ textAlign: "center", marginTop: 18, fontSize: 11, color: "#B5A898", textShadow: "0 1px 6px #000", letterSpacing: 0.5 }}>
           © Diseñado y creado por Psintech Solutions
           <br />
           809-268-3025 · Sistema POS v1.0
