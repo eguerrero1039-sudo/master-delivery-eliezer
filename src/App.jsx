@@ -1481,6 +1481,10 @@ function Comprobantes({ comprobantes, repartidores, beneficiarios, addBeneficiar
   const nombreRepartidor = (id) => repartidores.find((r) => r.id === id)?.nombre || "—";
   const [query, setQuery] = useState("");
   const [filtroFecha, setFiltroFecha] = useState("");
+  const [filtroRep, setFiltroRep] = useState("");
+  const [tam, setTam] = useState(50);
+  const [limite, setLimite] = useState(50);
+  useEffect(() => { setLimite(tam); }, [query, filtroFecha, filtroRep, tam]);
   const [nuevoBeneficiario, setNuevoBeneficiario] = useState("");
   const [creandoBeneficiario, setCreandoBeneficiario] = useState(false);
 
@@ -1497,9 +1501,10 @@ function Comprobantes({ comprobantes, repartidores, beneficiarios, addBeneficiar
         rep.includes(q) ||
         String(c.monto).includes(q);
       const coincideFecha = !filtroFecha || (c.fecha && c.fecha.startsWith(filtroFecha));
-      return coincideTexto && coincideFecha;
+      const coincideRep = !filtroRep || c.repartidorId === filtroRep;
+      return coincideTexto && coincideFecha && coincideRep;
     });
-  }, [query, filtroFecha, comprobantes, repartidores]);
+  }, [query, filtroFecha, filtroRep, comprobantes, repartidores]);
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
@@ -1533,24 +1538,45 @@ function Comprobantes({ comprobantes, repartidores, beneficiarios, addBeneficiar
       <div style={{ display: "flex", gap: 10, alignItems: "end", flexWrap: "wrap" }}>
         <div style={{ flex: "1 1 220px" }}>
           <Field label="Ver solo los de un día específico">
-            <DateField value={filtroFecha} onChange={setFiltroFecha} />
+            <DateField value={filtroFecha} onChange={setFiltroFecha} clearable />
           </Field>
         </div>
-        {filtroFecha && (
+        <div style={{ flex: "1 1 200px" }}>
+          <Field label="Ver solo los de un repartidor">
+            <select value={filtroRep} onChange={(e) => setFiltroRep(e.target.value)} style={inputStyle}>
+              <option value="">Todos los repartidores</option>
+              {repartidores.map((r) => (
+                <option key={r.id} value={r.id}>{r.nombre}</option>
+              ))}
+            </select>
+          </Field>
+        </div>
+        <div style={{ flex: "0 1 150px" }}>
+          <Field label="Mostrar">
+            <select value={tam} onChange={(e) => setTam(Number(e.target.value))} style={inputStyle}>
+              <option value={50}>Últimos 50</option>
+              <option value={100}>Últimos 100</option>
+              <option value={200}>Últimos 200</option>
+            </select>
+          </Field>
+        </div>
+        {(filtroFecha || filtroRep) && (
           <button
-            onClick={() => setFiltroFecha("")}
+            onClick={() => { setFiltroFecha(""); setFiltroRep(""); }}
             style={{ background: "none", border: "1px solid rgba(255,255,255,0.14)", color: "#A99C8C", borderRadius: 8, padding: "9px 12px", fontWeight: 600, fontSize: 12.5, height: 38 }}
           >
-            Quitar fecha
+            Quitar filtros
           </button>
         )}
       </div>
 
-      {(query || filtroFecha) && (
+      {(query || filtroFecha || filtroRep) && (
         <div style={{ fontSize: 12.5, color: "#A99C8C" }}>
           {filtrados.length} resultado{filtrados.length !== 1 ? "s" : ""}
           {query ? ` para "${query}"` : ""}
+          {filtroRep ? ` de ${nombreRepartidor(filtroRep)}` : ""}
           {filtroFecha ? ` del día seleccionado` : ""}
+          {" · Total: "}{money(filtrados.reduce((a, c) => a + Number(c.monto || 0), 0))}
         </div>
       )}
 
@@ -1706,9 +1732,9 @@ function Comprobantes({ comprobantes, repartidores, beneficiarios, addBeneficiar
           <Card style={{ textAlign: "center", color: "#A99C8C", fontSize: 13.5 }}>Todavía no hay comprobantes registrados.</Card>
         )}
         {comprobantes.length > 0 && filtrados.length === 0 && (
-          <Card style={{ textAlign: "center", color: "#A99C8C", fontSize: 13.5 }}>No se encontró ningún comprobante con "{query}".</Card>
+          <Card style={{ textAlign: "center", color: "#A99C8C", fontSize: 13.5 }}>No se encontró ningún comprobante{query ? ` con "${query}"` : ""}{filtroFecha || filtroRep ? " con esos filtros" : ""}.</Card>
         )}
-        {filtrados.map((c) => (
+        {filtrados.slice(0, limite).map((c) => (
           <div
             key={c.id}
             style={{
@@ -1749,6 +1775,14 @@ function Comprobantes({ comprobantes, repartidores, beneficiarios, addBeneficiar
             </div>
           </div>
         ))}
+        {filtrados.length > limite && (
+          <button
+            onClick={() => setLimite(limite + tam)}
+            style={{ background: "rgba(255,255,255,0.06)", border: "1px solid rgba(255,255,255,0.14)", color: "#fff", borderRadius: 10, padding: "11px 14px", fontWeight: 600, fontSize: 13.5 }}
+          >
+            Mostrar {tam} más (viendo {Math.min(limite, filtrados.length)} de {filtrados.length})
+          </button>
+        )}
       </div>
     </div>
   );
@@ -2286,7 +2320,7 @@ const MESES = ["Enero", "Febrero", "Marzo", "Abril", "Mayo", "Junio", "Julio", "
 const MESES_ABREV = ["Ene", "Feb", "Mar", "Abr", "May", "Jun", "Jul", "Ago", "Sep", "Oct", "Nov", "Dic"];
 const DIAS_SEMANA = ["Dom", "Lun", "Mar", "Mié", "Jue", "Vie", "Sáb"];
 
-function DateField({ value, onChange }) {
+function DateField({ value, onChange, clearable = false }) {
   const [open, setOpen] = useState(false);
   const initial = value ? new Date(value + "T00:00:00") : new Date();
   const [viewYear, setViewYear] = useState(initial.getFullYear());
@@ -2326,7 +2360,7 @@ function DateField({ value, onChange }) {
     setViewYear(y);
   }
 
-  const todayStr = new Date().toISOString().split("T")[0];
+  const todayStr = (() => { const n = new Date(); return `${n.getFullYear()}-${String(n.getMonth() + 1).padStart(2, "0")}-${String(n.getDate()).padStart(2, "0")}`; })();
   const cells = buildCells();
 
   return (
@@ -2400,6 +2434,25 @@ function DateField({ value, onChange }) {
                 );
               })}
             </div>
+
+            {clearable && (
+              <div style={{ display: "flex", justifyContent: "space-between", marginTop: 10 }}>
+                <button
+                  type="button"
+                  onClick={() => { onChange(""); setOpen(false); }}
+                  style={{ background: "none", border: "1px solid rgba(255,255,255,0.14)", color: "#A99C8C", borderRadius: 8, padding: "7px 12px", fontWeight: 600, fontSize: 12.5 }}
+                >
+                  Quitar fecha
+                </button>
+                <button
+                  type="button"
+                  onClick={() => { onChange(todayStr); setOpen(false); }}
+                  style={{ background: "none", border: "1px solid rgba(249,115,22,0.4)", color: "#FB923C", borderRadius: 8, padding: "7px 12px", fontWeight: 600, fontSize: 12.5 }}
+                >
+                  Hoy
+                </button>
+              </div>
+            )}
           </div>
         </>
       )}
