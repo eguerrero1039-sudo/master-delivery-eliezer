@@ -234,7 +234,9 @@ function normalizeData(parsed) {
   }
 
   return {
-    empresa: parsed.empresa && typeof parsed.empresa === "object" ? { nombre: parsed.empresa.nombre || "", telefono: parsed.empresa.telefono || "" } : { nombre: "", telefono: "" },
+    empresa: parsed.empresa && typeof parsed.empresa === "object"
+      ? { nombre: parsed.empresa.nombre || "", telefono: parsed.empresa.telefono || "", direccion: parsed.empresa.direccion || "", logo: parsed.empresa.logo || "", fondo: parsed.empresa.fondo || "" }
+      : { nombre: "", telefono: "", direccion: "", logo: "", fondo: "" },
     usuarios: Array.isArray(parsed.usuarios) ? parsed.usuarios : [],
     repartidores: Array.isArray(parsed.repartidores) ? parsed.repartidores : [],
     beneficiarios,
@@ -502,6 +504,36 @@ function Migracion({ viejo, onTerminar }) {
   );
 }
 
+// Reduce una imagen elegida por el usuario para que quepa en la base de datos sin pesar.
+function comprimirImagen(file, { maxDim, tipo, maxChars }) {
+  return new Promise((resolve, reject) => {
+    if (!file || !file.type.startsWith("image/")) return reject(new Error("Elige un archivo de imagen."));
+    const url = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => {
+      URL.revokeObjectURL(url);
+      let dim = maxDim;
+      let calidad = 0.8;
+      for (let intento = 0; intento < 12; intento++) {
+        const esc = Math.min(1, dim / Math.max(img.width, img.height));
+        const canvas = document.createElement("canvas");
+        canvas.width = Math.max(1, Math.round(img.width * esc));
+        canvas.height = Math.max(1, Math.round(img.height * esc));
+        const ctx = canvas.getContext("2d");
+        if (tipo === "image/jpeg") { ctx.fillStyle = "#000"; ctx.fillRect(0, 0, canvas.width, canvas.height); }
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+        const out = canvas.toDataURL(tipo, calidad);
+        if (out.length <= maxChars) return resolve(out);
+        dim = Math.round(dim * 0.8);
+        calidad = Math.max(0.4, calidad - 0.08);
+      }
+      reject(new Error("La imagen es muy pesada. Prueba con otra más pequeña."));
+    };
+    img.onerror = () => { URL.revokeObjectURL(url); reject(new Error("No se pudo leer la imagen.")); };
+    img.src = url;
+  });
+}
+
 function AuthScreen({ data, setData, onLogin }) {
   const [usuario, setUsuario] = useState("");
   const [pin, setPin] = useState("");
@@ -585,6 +617,10 @@ function AuthScreen({ data, setData, onLogin }) {
         @media (prefers-reduced-motion: reduce) { .scene * { animation: none !important; } }
       `}</style>
 
+      {data.empresa?.fondo && (
+        <div aria-hidden="true" style={{ position: "fixed", inset: 0, zIndex: 0, backgroundImage: `linear-gradient(rgba(14,10,7,0.55), rgba(14,10,7,0.75)), url(${data.empresa.fondo})`, backgroundSize: "cover", backgroundPosition: "center" }} />
+      )}
+      {!data.empresa?.fondo && (
       <div className="scene" aria-hidden="true">
         {[[8,12],[18,30],[30,8],[44,22],[58,10],[70,28],[82,14],[92,24],[12,44],[64,40],[88,46]].map(([l,t],i)=>(
           <span key={i} className="scene-star" style={{ left: l+"%", top: t+"%", animationDelay: (i*0.35)+"s" }} />
@@ -621,12 +657,17 @@ function AuthScreen({ data, setData, onLogin }) {
           </svg>
         </div>
       </div>
+      )}
 
       <div className="auth-fade" style={{ width: "100%", maxWidth: 400, position: "relative", zIndex: 1 }}>
         <div style={{ textAlign: "center", marginBottom: 22 }}>
+          {data.empresa?.logo ? (
+            <img src={data.empresa.logo} alt="Logo" style={{ maxWidth: 120, maxHeight: 90, objectFit: "contain", margin: "0 auto 14px", display: "block", filter: "drop-shadow(0 6px 16px rgba(0,0,0,0.5))" }} />
+          ) : (
           <div style={{ width: 58, height: 58, borderRadius: 16, background: "linear-gradient(135deg, #FB923C, #EA580C)", display: "flex", alignItems: "center", justifyContent: "center", margin: "0 auto 16px", boxShadow: "0 10px 28px rgba(234,88,12,0.45)" }}>
             <Receipt size={26} color="#fff" />
           </div>
+          )}
           <div style={{ fontFamily: "'Oswald', sans-serif", fontWeight: 700, fontSize: 26, color: "#fff", letterSpacing: 0.5, textTransform: "uppercase" }}>
             {data.empresa?.nombre || "Master Delivery Eliezer"}
           </div>
@@ -637,6 +678,9 @@ function AuthScreen({ data, setData, onLogin }) {
             <div style={{ fontSize: 12, color: "#A99C8C", marginTop: 4, display: "flex", alignItems: "center", justifyContent: "center", gap: 5 }}>
               <Phone size={12} /> {data.empresa.telefono}
             </div>
+          )}
+          {data.empresa?.direccion && (
+            <div style={{ fontSize: 12, color: "#A99C8C", marginTop: 4 }}>{data.empresa.direccion}</div>
           )}
           <div style={{ width: 60, height: 2, background: "linear-gradient(90deg, transparent, #F97316, transparent)", margin: "14px auto 0" }} />
         </div>
@@ -1188,9 +1232,13 @@ function Dashboard({ data, setData, tab, setTab, saving, error, setError, sessio
         <div style={{ maxWidth: "100%", margin: "0 auto", position: "relative" }}>
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, marginBottom: 6 }}>
             <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+              {data.empresa?.logo ? (
+                <img src={data.empresa.logo} alt="Logo" style={{ height: 36, maxWidth: 90, objectFit: "contain" }} />
+              ) : (
               <div style={{ width: 34, height: 34, borderRadius: 8, background: "#F97316", display: "flex", alignItems: "center", justifyContent: "center" }}>
                 <Receipt size={18} color="#fff" />
               </div>
+              )}
               <span className="mono" style={{ color: "#9CA9C4", fontSize: 12, letterSpacing: 2 }}>MASTER DELIVERY ELIEZER</span>
             </div>
             <div style={{ display: "flex", alignItems: "center", gap: 14 }}>
@@ -2138,6 +2186,23 @@ function Usuarios({ usuarios, repartidores, addUsuario, updateUsuario, deleteUsu
   const [editandoEmpresa, setEditandoEmpresa] = useState(false);
   const [empNombre, setEmpNombre] = useState(empresa?.nombre || "");
   const [empTelefono, setEmpTelefono] = useState(empresa?.telefono || "");
+  const [empDireccion, setEmpDireccion] = useState(empresa?.direccion || "");
+  const [empLogo, setEmpLogo] = useState(empresa?.logo || "");
+  const [empFondo, setEmpFondo] = useState(empresa?.fondo || "");
+  const [imgErr, setImgErr] = useState("");
+
+  async function elegirImagen(e, campo) {
+    const file = e.target.files && e.target.files[0];
+    e.target.value = "";
+    if (!file) return;
+    setImgErr("");
+    try {
+      if (campo === "logo") setEmpLogo(await comprimirImagen(file, { maxDim: 300, tipo: "image/png", maxChars: 90000 }));
+      else setEmpFondo(await comprimirImagen(file, { maxDim: 1400, tipo: "image/jpeg", maxChars: 220000 }));
+    } catch (er) {
+      setImgErr(er.message || "No se pudo usar esa imagen.");
+    }
+  }
 
   async function handleAdd(e) {
     e.preventDefault();
@@ -2179,9 +2244,29 @@ function Usuarios({ usuarios, repartidores, addUsuario, updateUsuario, deleteUsu
             <Field label="Teléfono">
               <input value={empTelefono} onChange={(e) => setEmpTelefono(e.target.value)} style={inputStyle} placeholder="ej. 809-555-1234" />
             </Field>
+            <div style={{ gridColumn: "1 / -1" }}>
+              <Field label="Dirección">
+                <input value={empDireccion} onChange={(e) => setEmpDireccion(e.target.value)} style={inputStyle} placeholder="ej. Calle Principal #12, Punta Cana" />
+              </Field>
+            </div>
+            <div>
+              <Field label="Logo de la empresa">
+                {empLogo && <img src={empLogo} alt="Logo" style={{ maxHeight: 70, maxWidth: "100%", objectFit: "contain", display: "block", marginBottom: 8, background: "rgba(255,255,255,0.06)", borderRadius: 8, padding: 6 }} />}
+                <input type="file" accept="image/*" onChange={(e) => elegirImagen(e, "logo")} style={{ fontSize: 12.5, color: "#A99C8C", maxWidth: "100%" }} />
+                {empLogo && <button type="button" onClick={() => setEmpLogo("")} style={{ marginTop: 6, background: "none", border: "none", color: "#F87171", fontSize: 12.5, fontWeight: 600, padding: 0 }}>Quitar logo</button>}
+              </Field>
+            </div>
+            <div>
+              <Field label="Fondo de la pantalla de entrada">
+                {empFondo && <img src={empFondo} alt="Fondo" style={{ maxHeight: 70, maxWidth: "100%", objectFit: "cover", display: "block", marginBottom: 8, borderRadius: 8 }} />}
+                <input type="file" accept="image/*" onChange={(e) => elegirImagen(e, "fondo")} style={{ fontSize: 12.5, color: "#A99C8C", maxWidth: "100%" }} />
+                {empFondo && <button type="button" onClick={() => setEmpFondo("")} style={{ marginTop: 6, background: "none", border: "none", color: "#F87171", fontSize: 12.5, fontWeight: 600, padding: 0 }}>Quitar fondo (vuelve la moto animada)</button>}
+              </Field>
+            </div>
+            {imgErr && <div style={{ gridColumn: "1 / -1", color: "#F87171", fontSize: 12.5 }}>{imgErr}</div>}
             <div style={{ gridColumn: "1 / -1", display: "flex", gap: 8 }}>
               <button
-                onClick={() => { updateEmpresa({ nombre: empNombre.trim(), telefono: empTelefono.trim() }); setEditandoEmpresa(false); }}
+                onClick={() => { updateEmpresa({ nombre: empNombre.trim(), telefono: empTelefono.trim(), direccion: empDireccion.trim(), logo: empLogo, fondo: empFondo }); setEditandoEmpresa(false); }}
                 style={{ background: "#F97316", color: "#fff", border: "none", borderRadius: 8, padding: "8px 14px", fontWeight: 600, fontSize: 13 }}
               >
                 Guardar
@@ -2195,6 +2280,7 @@ function Usuarios({ usuarios, repartidores, addUsuario, updateUsuario, deleteUsu
           <div style={{ fontSize: 13.5, color: empresa?.nombre ? "#F3EEE7" : "#A99C8C" }}>
             {empresa?.nombre || "Sin nombre de empresa configurado"}
             {empresa?.telefono && ` · ${empresa.telefono}`}
+            {empresa?.direccion && ` · ${empresa.direccion}`}
           </div>
         )}
       </Card>
