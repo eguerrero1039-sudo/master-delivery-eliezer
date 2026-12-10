@@ -857,7 +857,7 @@ function Dashboard({ data, setData, tab, setTab, saving, error, setError, sessio
   const miUsuario = data.usuarios.find((u) => u.id === session.usuarioId);
   const miRepartidor = !isAdmin ? repartidores.find((r) => r.id === session.repartidorId) : null;
 
-  const emptyForm = { monto: "", referencia: "", beneficiario: "", beneficiarioId: "", banco: "", fecha: "", repartidorId: repartidores[0]?.id || "", nota: "", comisionManual: "" };
+  const emptyForm = { monto: "", referencia: "", beneficiario: "", beneficiarioId: "", banco: "", fecha: "", repartidorId: "", nota: "", comisionManual: "" };
   const [form, setForm] = useState(emptyForm);
 
   const totales = useMemo(() => {
@@ -929,6 +929,10 @@ function Dashboard({ data, setData, tab, setTab, saving, error, setError, sessio
   function handleSubmitComprobante(e) {
     if (e && e.preventDefault) e.preventDefault();
     if (!form.monto || !form.referencia || !form.fecha) return;
+    if (!form.repartidorId || !repartidores.some((r) => r.id === form.repartidorId)) {
+      setError("Elige el repartidor de este comprobante (escribe su nombre y toca el cuadrito).");
+      return;
+    }
 
     const turnoAbierto = turnosCaja.find((t) => t.estado === "abierta");
     if (!turnoAbierto) {
@@ -1525,6 +1529,73 @@ function MiCuenta({ repartidor, comprobantes }) {
   );
 }
 
+// Elegir repartidor escribiendo parte del nombre y tocando un cuadrito.
+// Sin texto: salen primero los repartidores usados más recientemente.
+function RepartidorPicker({ repartidores, comprobantes, value, onChange }) {
+  const [q, setQ] = useState("");
+  const norm = (t) => (t || "").toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+
+  const orden = useMemo(() => {
+    const vistos = [];
+    for (const c of comprobantes) {
+      if (c.repartidorId && !vistos.includes(c.repartidorId)) vistos.push(c.repartidorId);
+      if (vistos.length >= 12) break;
+    }
+    const recientes = vistos.map((id) => repartidores.find((r) => r.id === id)).filter(Boolean);
+    const resto = repartidores
+      .filter((r) => !vistos.includes(r.id))
+      .sort((a, b) => a.nombre.localeCompare(b.nombre));
+    return [...recientes, ...resto];
+  }, [repartidores, comprobantes]);
+
+  const t = norm(q.trim());
+  const lista = t
+    ? orden
+        .filter((r) => norm(r.nombre).includes(t))
+        .sort((a, b) => (norm(b.nombre).startsWith(t) ? 1 : 0) - (norm(a.nombre).startsWith(t) ? 1 : 0))
+    : orden.slice(0, 12);
+  const elegido = repartidores.find((r) => r.id === value);
+
+  return (
+    <div>
+      {elegido ? (
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, background: "rgba(249,115,22,0.16)", border: "1px solid rgba(249,115,22,0.5)", borderRadius: 10, padding: "10px 12px" }}>
+          <span style={{ fontWeight: 700, fontSize: 14 }}>✓ {elegido.nombre}</span>
+          <button type="button" onClick={() => { onChange(""); setQ(""); }} style={{ background: "none", border: "1px solid rgba(255,255,255,0.2)", color: "#F3EEE7", borderRadius: 8, padding: "5px 10px", fontSize: 12.5, fontWeight: 600 }}>
+            Cambiar
+          </button>
+        </div>
+      ) : (
+        <>
+          <input
+            value={q}
+            onChange={(e) => setQ(e.target.value)}
+            placeholder="Escribe el nombre del repartidor… (ej. M)"
+            style={inputStyle}
+            autoComplete="off"
+          />
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginTop: 8 }}>
+            {lista.map((r) => (
+              <button
+                type="button"
+                key={r.id}
+                onClick={() => { onChange(r.id); setQ(""); }}
+                style={{ background: "rgba(255,255,255,0.07)", border: "1px solid rgba(255,255,255,0.16)", color: "#F3EEE7", borderRadius: 9, padding: "8px 12px", fontSize: 13.5, fontWeight: 600 }}
+              >
+                {r.nombre}
+              </button>
+            ))}
+            {lista.length === 0 && <span style={{ fontSize: 12.5, color: "#A99C8C" }}>Ningún repartidor coincide con "{q}".</span>}
+          </div>
+          {!t && repartidores.length > 12 && (
+            <div style={{ fontSize: 11.5, color: "#A99C8C", marginTop: 6 }}>Se muestran los más recientes. Escribe para buscar al resto.</div>
+          )}
+        </>
+      )}
+    </div>
+  );
+}
+
 function Comprobantes({ comprobantes, repartidores, beneficiarios, addBeneficiario, showForm, setShowForm, form, setForm, handleSubmit, deleteComprobante, startEdit, editingComprobanteId, dupWarning, setDupWarning }) {
   const nombreRepartidor = (id) => repartidores.find((r) => r.id === id)?.nombre || "—";
   const [query, setQuery] = useState("");
@@ -1743,12 +1814,13 @@ function Comprobantes({ comprobantes, repartidores, beneficiarios, addBeneficiar
                 onChange={(v) => setForm({ ...form, fecha: v })}
               />
             </Field>
-            <Field label="Repartidor">
-              <select value={form.repartidorId} onChange={(e) => setForm({ ...form, repartidorId: e.target.value })} style={inputStyle}>
-                {repartidores.map((r) => (
-                  <option key={r.id} value={r.id}>{r.nombre}</option>
-                ))}
-              </select>
+            <Field label="Repartidor (obligatorio)">
+              <RepartidorPicker
+                repartidores={repartidores}
+                comprobantes={comprobantes}
+                value={form.repartidorId}
+                onChange={(id) => setForm({ ...form, repartidorId: id })}
+              />
             </Field>
             <Field label="Nota / pedido">
               <input value={form.nota} onChange={(e) => setForm({ ...form, nota: e.target.value })} style={inputStyle} />
